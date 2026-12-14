@@ -24,7 +24,6 @@ add_library(sysy_backend OBJECT
     targets/riscv64/isel/rv64_dag_isel.cpp
     targets/riscv64/isel/rv64_ir_isel.cpp
     targets/riscv64/passes/lowering/frame_lowering.cpp
-    targets/riscv64/passes/lowering/phi_elimination.cpp
     targets/riscv64/passes/lowering/stack_lowering.cpp
     targets/riscv64/rv64_codegen.cpp
     targets/riscv64/rv64_defs.cpp

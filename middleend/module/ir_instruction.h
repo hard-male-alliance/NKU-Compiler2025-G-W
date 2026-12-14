@@ -167,7 +167,7 @@ namespace ME
 
       public:
         AllocaInst(DataType t, Operand* r, std::vector<int> d = {}, const std::string& c = "")
-            : Instruction(Operator::ALLOCA, c), dt(t), res(r), dims(d)
+            : Instruction(Operator::ALLOCA, c), dt(t), res(r), dims(std::move(d))
         {}
         ~AllocaInst() override = default;
 

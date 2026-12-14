@@ -17,10 +17,10 @@ add_custom_command(OUTPUT ${parser_outputs}
 )
 flex_target(SysYLexer parser/lexer.l "${parser_dir}/lexer.cpp")
 add_custom_command(OUTPUT ${FLEX_SysYLexer_OUTPUTS} APPEND DEPENDS "${parser_dir}/yacc.h")
-# Bison 3.8's C++ skeleton has an unused error counter under Clang/NDEBUG.
+# Bison 3.8's C++ skeleton has an unused error counter under Clang and GCC 16.
 # Scope this workaround to generated code; keep -Werror on handwritten sources.
 set_source_files_properties("${parser_dir}/yacc.cpp" PROPERTIES COMPILE_OPTIONS
-    "$<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wno-unused-but-set-variable>")
+    "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wno-unused-but-set-variable>")
 add_custom_target(sysy_parser_generated
     DEPENDS ${parser_outputs} ${FLEX_SysYLexer_OUTPUTS})
 

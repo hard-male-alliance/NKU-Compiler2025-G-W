@@ -72,7 +72,7 @@ namespace ME
         {
             std::vector<int> dims;
             if (count) dims.push_back(static_cast<ImmeI32Operand*>(count)->value);
-            entry->insertFront(new AllocaInst(type, ptr, dims));
+            entry->insertFront(new AllocaInst(type, ptr, std::move(dims)));
             return ptr;
         }
         if (!savedStack)

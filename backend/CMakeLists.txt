@@ -7,6 +7,7 @@ add_library(sysy_backend OBJECT
     isel/phi_elimination.cpp
     mir/m_codegen.cpp
     mir/m_defs.cpp
+    mir/m_layout.cpp
     ra/linear_scan.cpp
     target/registry.cpp
     targets/aarch64/aarch64_codegen.cpp

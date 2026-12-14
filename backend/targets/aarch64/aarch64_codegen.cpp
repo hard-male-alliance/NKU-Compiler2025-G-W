@@ -1,273 +1,175 @@
 #include <backend/targets/aarch64/aarch64_codegen.h>
-#include <backend/targets/aarch64/aarch64_defs.h>
-#include <sstream>
+#include <backend/targets/aarch64/aarch64_instr_adapter.h>
+#include <charconv>
+#include <cstdlib>
 
 namespace BE::AArch64
 {
-    static std::string formatOperand(Operand* op)
+    namespace
     {
-        if (auto* regOp = dynamic_cast<RegOperand*>(op)) return formatRegister(regOp->reg);
-        if (auto* immOp = dynamic_cast<ImmeOperand*>(op)) return "#" + std::to_string(immOp->value);
-        if (auto* memOp = dynamic_cast<MemOperand*>(op))
+        Instr& machine(MInstruction* inst)
         {
-            std::string baseStr = formatRegister(memOp->base);
-            return "[" + baseStr + ", #" + std::to_string(memOp->offset) + "]";
+            if (inst->kind != InstKind::TARGET)
+                ERROR("Unexpanded AArch64 pseudo-instruction %d", static_cast<int>(inst->kind));
+            return *static_cast<Instr*>(inst);
         }
-        return "unknown_op";
+
+        // Maximum encoded size, including a possible long-branch expansion.
+        int maxSize(const Instr& inst)
+        {
+            if (inst.op == Operator::LA) return 8;
+            if (getOpInfoType(inst.op) != OpType::L) return 4;
+            return inst.op == Operator::B ? 12 : 16;
+        }
+
+        Cond branchCondition(const Instr& branch)
+        {
+            switch (branch.op)
+            {
+                case Operator::BCOND: return static_cast<CondOperand*>(branch.operands[0])->cond;
+                case Operator::BEQ: return Cond::EQ;
+                case Operator::BNE: return Cond::NE;
+                case Operator::BLT: return Cond::LT;
+                case Operator::BLE: return Cond::LE;
+                case Operator::BGT: return Cond::GT;
+                case Operator::BGE: return Cond::GE;
+                default: ERROR("Invalid AArch64 branch opcode %d", static_cast<int>(branch.op));
+            }
+        }
+    }  // namespace
+
+    void Codegen::generateAssembly() { emitELF("\t.arch armv8-a", Targeting::AArch64::InstrAdapter{}); }
+
+    std::string Codegen::label(int id) const { return ".L" + cur_func_->name + "_" + std::to_string(id); }
+
+    int Codegen::instructionBytes(MInstruction* inst) const { return maxSize(machine(inst)); }
+
+    void Codegen::printAddress(Register reg, const std::string& symbol)
+    {
+        out_ << "\tadrp ";
+        printOperand(reg);
+        out_ << ", " << symbol << "\n\tadd ";
+        printOperand(reg);
+        out_ << ", ";
+        printOperand(reg);
+        out_ << ", :lo12:" << symbol << '\n';
     }
 
-    void Codegen::generateAssembly()
+    void Codegen::printCondition(const Instr& inst, bool invert)
     {
-        out_ << ".text\n";
-        out_ << ".arch armv8-a\n";
-
-        for (auto* func : module_->functions) emitFunction(func);
-
-        if (module_->globals.empty()) return;
-
-        out_ << "\n.data\n";
-        for (auto* gv : module_->globals)
+        if (inst.op == Operator::CBZ || inst.op == Operator::CBNZ)
         {
-            out_ << gv->name << ":\n";
-            if (gv->isScalar())
+            out_ << ((inst.op == Operator::CBZ) != invert ? "\tcbz " : "\tcbnz ");
+            printOperand(inst.operands[0]);
+            out_ << ", ";
+            return;
+        }
+        const auto cond = branchCondition(inst);
+        out_ << "\tb." << conditionName(invert ? inverse(cond) : cond) << ' ';
+    }
+
+    void Codegen::printBranch(MInstruction* mi, int target, bool invert, int64_t delta)
+    {
+        const auto& inst        = machine(mi);
+        const auto  name        = label(target);
+        const auto  distance    = std::abs(delta);
+        const bool  conditional = inst.op != Operator::B;
+        if (conditional && distance < (1 << 20))
+        {
+            printCondition(inst, invert);
+            out_ << name << '\n';
+            return;
+        }
+
+        if (conditional)
+        {
+            printCondition(inst, !invert);
+            out_ << "1f\n";
+        }
+        if (distance < (1 << 27) - 4)
+            out_ << "\tb " << name << '\n';
+        else
+        {
+            printAddress(PR::x16, name);
+            out_ << "\tbr x16\n";
+        }
+        if (conditional) out_ << "1:\n";
+    }
+
+    void Codegen::printInstruction(MInstruction* inst)
+    {
+        const auto& target = machine(inst);
+        const auto  op     = target.op;
+        const auto& args   = target.operands;
+        if (op == Operator::LA)
+            return printAddress(static_cast<RegOperand*>(args[0])->reg, static_cast<SymbolOperand*>(args[1])->name);
+        if (op == Operator::INCOMING || op == Operator::FILOAD || op == Operator::FISTORE)
+            ERROR("Unresolved AArch64 stack reference in %s", cur_func_->name.c_str());
+
+        out_ << '\t' << getOpInfoAsm(op);
+        if ((op == Operator::LDR || op == Operator::STR) && args.size() > 2)
+        {
+            out_ << ' ';
+            printOperand(args[0]);
+            out_ << ", [";
+            printOperand(args[1]);
+            out_ << (args.size() == 3 ? ", :lo12:" : ", ");
+            printOperand(args[2]);
+            if (args.size() == 4)
             {
-                if (gv->type == I32 || gv->type == F32)
-                {
-                    int val = gv->initVals.empty() ? 0 : gv->initVals[0];
-                    out_ << "  .word " << val << "\n";
-                }
-                else if (gv->type == I64 || gv->type == PTR || gv->type == F64)
-                {
-                    long long val = gv->initVals.empty() ? 0 : (long long)gv->initVals[0];
-                    out_ << "  .quad " << val << "\n";
-                }
-                continue;
+                out_ << (args[2]->dt == I32 ? ", sxtw " : ", lsl ");
+                printOperand(args[3]);
             }
-            int total_elems = 1;
-            for (int d : gv->dims) total_elems *= d;
-            bool is32 = (gv->type == I32 || gv->type == F32);
-            int  sz   = is32 ? 4 : 8;
-            if (gv->initVals.empty())
-                out_ << "  .zero " << (total_elems * sz) << "\n";
+            out_ << "]\n";
+            return;
+        }
+        for (size_t i = 0; i < args.size(); ++i)
+        {
+            out_ << (i ? ", " : " ");
+            if (i == 2 && (op == Operator::MOVK || op == Operator::MOVZ || op == Operator::MOVN)) out_ << "lsl ";
+            if (i == 3 && op == Operator::ADD_LSR) out_ << "lsr ";
+            if (i == 3 && op == Operator::SUB_LSL) out_ << "lsl ";
+            if (i == 3 && op == Operator::ADD) out_ << (args[2]->dt == I32 ? "sxtw " : "lsl ");
+            if (op == Operator::FCMP && dynamic_cast<ImmeOperand*>(args[i]))
+                out_ << "#0.0";
             else
-            {
-                int zero_cum = 0;
-                for (int v : gv->initVals)
-                {
-                    if (v == 0)
-                    {
-                        zero_cum += sz;
-                        continue;
-                    }
-                    if (zero_cum)
-                    {
-                        out_ << "  .zero " << zero_cum << "\n";
-                        zero_cum = 0;
-                    }
-                    if (is32)
-                        out_ << "  .word " << v << "\n";
-                    else
-                        out_ << "  .quad " << v << "\n";
-                }
-                if (zero_cum) out_ << "  .zero " << zero_cum << "\n";
-            }
+                printOperand(args[i]);
         }
+        out_ << '\n';
     }
 
-    void Codegen::emitFunction(BE::Function* func)
+    void Codegen::printOperand(const Register& reg)
     {
-        cur_func_ = func;
-
-        out_ << "\n";
-        out_ << ".globl " << func->name << "\n";
-        out_ << func->name << ":\n";
-
-        for (auto& [id, block] : func->blocks) emitBlock(block);
+        if (reg.isVreg) ERROR("Unallocated AArch64 register %u in %s", reg.rId, cur_func_->name.c_str());
+        out_ << formatPhysReg(reg, reg.dt);
     }
 
-    void Codegen::emitBlock(BE::Block* block)
+    void Codegen::printOperand(Operand* operand)
     {
-        out_ << "." << cur_func_->name << "_" << block->blockId << ":\n";
-        for (auto* inst : block->insts) emitInstruction(inst);
-    }
-
-    void Codegen::emitInstruction(BE::MInstruction* minst)
-    {
-        if (minst->kind == BE::InstKind::MOVE)
+        if (auto* value = dynamic_cast<RegOperand*>(operand)) return printOperand(value->reg);
+        if (auto* value = dynamic_cast<ImmeOperand*>(operand))
+            out_ << '#' << value->value;
+        else if (auto* value = dynamic_cast<CondOperand*>(operand))
+            out_ << conditionName(value->cond);
+        // Quoting keeps valid function names such as fp and x29 distinct
+        // from the register tokens of the integrated assembler.
+        else if (auto* symbol = dynamic_cast<SymbolOperand*>(operand))
+            out_ << '"' << symbol->name << '"';
+        else if (auto* mem = dynamic_cast<MemOperand*>(operand))
         {
-            auto* moveInst = static_cast<BE::MoveInst*>(minst);
-            out_ << "  MOVE " << formatOperand(moveInst->dest) << ", " << formatOperand(moveInst->src) << "\n";
-            if (minst->comment != "") out_ << "  // " << minst->comment << "\n";
-            return;
+            out_ << '[';
+            printOperand(mem->base);
+            if (mem->offset) out_ << ", #" << mem->offset;
+            out_ << ']';
         }
-
-        if (minst->kind != BE::InstKind::TARGET)
-            ERROR("Unhandled non-target instruction %u in assembly generation.", static_cast<unsigned>(minst->kind));
-
-        auto*             inst = static_cast<Instr*>(minst);
-        std::stringstream ss;
-
-        if (inst->op == Operator::LA)
+        else if (auto* fp = dynamic_cast<F32Operand*>(operand))
         {
-            auto* dst = static_cast<RegOperand*>(inst->operands[0]);
-            auto* sym = static_cast<SymbolOperand*>(inst->operands[1]);
-            ss << "  ldr " << formatOperand(dst) << ", =" << sym->name;
-            out_ << ss.str() << "\n";
-            return;
+            char buffer[32];
+            auto end = std::to_chars(buffer, buffer + sizeof(buffer), fp->val, std::chars_format::fixed, 7).ptr;
+            out_ << '#';
+            out_.write(buffer, end - buffer);
         }
-
-        auto opAsm  = getOpInfoAsm(inst->op);
-        auto opType = getOpInfoType(inst->op);
-
-        ss << "  " << opAsm;
-
-        switch (opType)
-        {
-            case OpType::L:
-            {
-                auto* lb = static_cast<LabelOperand*>(inst->operands[0]);
-                ss << " " << "." << cur_func_->name << "_" << lb->targetBlockId;
-                break;
-            }
-            case OpType::SYM:
-            {
-                auto* so = static_cast<SymbolOperand*>(inst->operands[0]);
-                ss << " " << so->name;
-                break;
-            }
-            case OpType::P:
-            {
-                if (inst->op == Operator::STP)
-                {
-                    auto* r1 = static_cast<RegOperand*>(inst->operands[0]);
-                    auto* r2 = static_cast<RegOperand*>(inst->operands[1]);
-                    auto* rb = static_cast<RegOperand*>(inst->operands[2]);
-                    auto* io = static_cast<ImmeOperand*>(inst->operands[3]);
-                    ss << " " << formatOperand(r1) << ", " << formatOperand(r2) << ", [" << formatOperand(rb) << ", #"
-                       << io->value << "]!";
-                }
-                else if (inst->op == Operator::LDP)
-                {
-                    auto* r1 = static_cast<RegOperand*>(inst->operands[0]);
-                    auto* r2 = static_cast<RegOperand*>(inst->operands[1]);
-                    auto* rb = static_cast<RegOperand*>(inst->operands[2]);
-                    auto* io = static_cast<ImmeOperand*>(inst->operands[3]);
-                    ss << " " << formatOperand(r1) << ", " << formatOperand(r2) << ", [" << formatOperand(rb) << "], #"
-                       << io->value;
-                }
-                break;
-            }
-            case OpType::R2:
-                if (inst->op == Operator::LA)
-                {
-                    auto* dst = static_cast<RegOperand*>(inst->operands[0]);
-                    auto* sym = static_cast<SymbolOperand*>(inst->operands[1]);
-                    ss << " " << formatOperand(dst) << ", =" << sym->name;
-                }
-                else if (inst->op == Operator::CMP)
-                {
-                    if (dynamic_cast<ImmeOperand*>(inst->operands[1]) != nullptr)
-                        ss << " " << formatOperand(inst->operands[0]) << ", #"
-                           << static_cast<ImmeOperand*>(inst->operands[1])->value;
-                    else
-                        ss << " " << formatOperand(inst->operands[0]) << ", " << formatOperand(inst->operands[1]);
-                }
-                else if (inst->op == Operator::CSET)
-                {
-                    auto*       dst  = static_cast<RegOperand*>(inst->operands[0]);
-                    auto*       cc   = static_cast<ImmeOperand*>(inst->operands[1]);
-                    const char* cond = "eq";
-                    switch (cc->value)
-                    {
-                        case 0: cond = "eq"; break;   // Equal
-                        case 1: cond = "ne"; break;   // Not Equal
-                        case 2: cond = "hs"; break;   // Unsigned >= (HS/CS)
-                        case 3: cond = "lo"; break;   // Unsigned < (LO/CC)
-                        case 8: cond = "hi"; break;   // Unsigned >
-                        case 9: cond = "ls"; break;   // Unsigned <=
-                        case 10: cond = "ge"; break;  // Signed >=
-                        case 11: cond = "lt"; break;  // Signed <
-                        case 12: cond = "gt"; break;  // Signed >
-                        case 13: cond = "le"; break;  // Signed <=
-                        default: cond = "eq"; break;
-                    }
-                    ss << " " << formatOperand(dst) << ", " << cond;
-                }
-                else if (inst->op == Operator::MOV)
-                {
-                    auto* dst = static_cast<RegOperand*>(inst->operands[0]);
-                    auto* src = static_cast<RegOperand*>(inst->operands[1]);
-                    bool  isFloatMove =
-                        (dst->reg.dt == F32 || dst->reg.dt == F64) && (src->reg.dt == F32 || src->reg.dt == F64);
-                    if (isFloatMove)
-                    {
-                        ss.str("");
-                        ss << "  fmov " << formatOperand(inst->operands[0]) << ", " << formatOperand(inst->operands[1]);
-                    }
-                    else { ss << " " << formatOperand(inst->operands[0]) << ", " << formatOperand(inst->operands[1]); }
-                }
-                else
-                    ss << " " << formatOperand(inst->operands[0]) << ", " << formatOperand(inst->operands[1]);
-                break;
-            case OpType::R:
-            {
-                if (inst->op == Operator::MOVZ || inst->op == Operator::MOVK || inst->op == Operator::MOVN)
-                {
-                    ss << " " << formatOperand(inst->operands[0]);
-                    if (inst->operands.size() >= 2 && dynamic_cast<ImmeOperand*>(inst->operands[1]) != nullptr)
-                    {
-                        ss << ", #" << static_cast<ImmeOperand*>(inst->operands[1])->value;
-                        if (inst->operands.size() >= 3 && dynamic_cast<ImmeOperand*>(inst->operands[2]) != nullptr)
-                        {
-                            ss << ", lsl #" << static_cast<ImmeOperand*>(inst->operands[2])->value;
-                        }
-                    }
-                }
-                else
-                {
-                    ss << " " << formatOperand(inst->operands[0]) << ", " << formatOperand(inst->operands[1]) << ", ";
-                    if (inst->operands.size() >= 3)
-                    {
-                        if (dynamic_cast<ImmeOperand*>(inst->operands[2]) != nullptr)
-                            ss << "#" << static_cast<ImmeOperand*>(inst->operands[2])->value;
-                        else
-                            ss << formatOperand(inst->operands[2]);
-                    }
-                }
-                break;
-            }
-            case OpType::M:
-                ss << " " << formatOperand(inst->operands[0]) << ", " << formatOperand(inst->operands[1]);
-                break;
-            case OpType::Z:
-            {
-                if (inst->op == Operator::RET)
-                    ;
-                else if (inst->op == Operator::STP)
-                {
-                    auto* r1 = static_cast<RegOperand*>(inst->operands[0]);
-                    auto* r2 = static_cast<RegOperand*>(inst->operands[1]);
-                    auto* rb = static_cast<RegOperand*>(inst->operands[2]);
-                    auto* io = static_cast<ImmeOperand*>(inst->operands[3]);
-                    ss << " " << formatOperand(r1) << ", " << formatOperand(r2) << ", [" << formatOperand(rb) << ", #"
-                       << io->value << "]!";
-                }
-                else if (inst->op == Operator::LDP)
-                {
-                    auto* r1 = static_cast<RegOperand*>(inst->operands[0]);
-                    auto* r2 = static_cast<RegOperand*>(inst->operands[1]);
-                    auto* rb = static_cast<RegOperand*>(inst->operands[2]);
-                    auto* io = static_cast<ImmeOperand*>(inst->operands[3]);
-                    ss << " " << formatOperand(r1) << ", " << formatOperand(r2) << ", [" << formatOperand(rb) << "], "
-                       << "#" << io->value;
-                }
-                break;
-            }
-        }
-        out_ << ss.str();
-
-        if (minst->comment != "") out_ << "  // " << minst->comment;
-
-        out_ << "\n";
+        else
+            ERROR("Unknown AArch64 operand in %s", cur_func_->name.c_str());
     }
 }  // namespace BE::AArch64

@@ -8,6 +8,11 @@
 #include <backend/mir/m_defs.h>
 #include <iostream>
 
+namespace BE::Targeting
+{
+    class TargetInstrAdapter;
+}
+
 namespace BE
 {
     class MCodeGen
@@ -27,17 +32,19 @@ namespace BE
         Function*     cur_func_;
         Block*        cur_block_;
 
-        virtual void printHeader()                        = 0;
-        virtual void printFunctions()                     = 0;
-        virtual void printFunction(Function* func)        = 0;
-        virtual void printBlock(Block* block)             = 0;
-        virtual void printInstruction(MInstruction* inst) = 0;
-        virtual void printGlobalDefinitions()             = 0;
+        virtual void printInstruction(MInstruction* inst)                                      = 0;
+        virtual int  instructionBytes(MInstruction* inst) const                                = 0;
+        virtual void printBranch(MInstruction* inst, int label, bool invert, int64_t distance) = 0;
 
         virtual void printOperand(const Register& reg) = 0;
         virtual void printOperand(Operand* op)         = 0;
 
         virtual void printPseudoMove(MoveInst* inst);
+        void         emitELF(const char* attributes, const Targeting::TargetInstrAdapter& isa);
+
+      private:
+        void emitGlobals();
+        void emitBlocks(Function& func, const Targeting::TargetInstrAdapter& isa);
     };
 }  // namespace BE
 

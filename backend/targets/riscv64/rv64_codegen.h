@@ -10,27 +10,24 @@ namespace BE::RV64
     class CodeGen : public BE::MCodeGen
     {
       public:
-        CodeGen(BE::Module* module, std::ostream& output);
-
+        using MCodeGen::MCodeGen;
         void generateAssembly() override;
 
       protected:
-        void printHeader() override;
-        void printFunctions() override;
-        void printFunction(BE::Function* func) override;
-        void printBlock(BE::Block* block) override;
+        int  instructionBytes(MInstruction* inst) const override;
+        void printBranch(MInstruction* inst, int label, bool invert, int64_t distance) override;
         void printInstruction(BE::MInstruction* inst) override;
-        void printGlobalDefinitions() override;
 
         void printOperand(const Register& reg) override;
         void printOperand(BE::Operand* op) override;
 
       private:
-        void printASM(Instr* inst);
+        void printJump(int target, int64_t distance);
+        void printConditional(const Instr& inst, Operator op, int target, int64_t distance);
+        void printOp(MInstruction* inst);
+        void printBlockName(int id);
+        void printImmediate(const Instr& inst);
         void printOperand(const Label& label);
-
-        std::string getOpInfoAsm(Operator op);
-        OpType      getOpInfoType(Operator op);
     };
 }  // namespace BE::RV64
 

@@ -1,31 +1,28 @@
-#ifndef __BACKEND_TARGETS_AARCH64_AARCH64_CODEGEN_H__
-#define __BACKEND_TARGETS_AARCH64_AARCH64_CODEGEN_H__
+#ifndef SYSY_AARCH64_CODEGEN_H
+#define SYSY_AARCH64_CODEGEN_H
 
-#include <backend/mir/m_module.h>
 #include <backend/mir/m_codegen.h>
-#include <iostream>
+#include <backend/targets/aarch64/aarch64_defs.h>
 
 namespace BE::AArch64
 {
-    class Codegen
+    class Codegen final : public MCodeGen
     {
       public:
-        Codegen(BE::Module* module, std::ostream& out) : module_(module), out_(out) {}
-
-        void generateAssembly();
+        using MCodeGen::MCodeGen;
+        void generateAssembly() override;
 
       private:
-        BE::Module*   module_;
-        std::ostream& out_;
+        int  instructionBytes(MInstruction* inst) const override;
+        void printBranch(MInstruction* inst, int label, bool invert, int64_t distance) override;
+        void printInstruction(MInstruction* inst) override;
+        void printOperand(const Register& reg) override;
+        void printOperand(Operand* operand) override;
 
-        BE::Function* cur_func_       = nullptr;
-        /// Reserved for the frame-size handling implemented in the backend lab.
-        [[maybe_unused]] int cur_stack_size_ = 0;
-
-        void emitFunction(BE::Function* func);
-        void emitBlock(BE::Block* block);
-        void emitInstruction(BE::MInstruction* inst);
+        std::string label(int id) const;
+        void        printCondition(const Instr& branch, bool invert);
+        void        printAddress(Register reg, const std::string& symbol);
     };
 }  // namespace BE::AArch64
 
-#endif  // __BACKEND_TARGETS_AARCH64_AARCH64_CODEGEN_H__
+#endif

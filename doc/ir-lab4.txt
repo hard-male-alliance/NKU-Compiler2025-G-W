@@ -1,0 +1,221 @@
+Lab4: optimizing the SysY middle end -- 2026-12-14
+==================================================
+
+Scope and entry points
+----------------------
+Base: 03b568f (Lab3, including the tensor extension). The Lab4 requirements
+come from README.md, the driver and the supplied testcases. All transforms
+operate on ME::Module in this compiler. External LLVM tools assemble, check
+and execute the resulting IR in tests; the optimizer itself runs in C++.
+
+main.cpp calls ME::optimize in middleend/pass/optimize.cpp after lowering:
+
+  -O0 (default)    Return the original module.
+  -O / -O1         Simplify CFG -> mem2reg -> CSE -> SCCP -> unify returns
+                   -> simplify CFG -> ADCE -> LICM -> integer reassociation
+                   -> CSE -> simplify CFG -> ADCE.
+  -O2              Also inline after promoting both caller and callee.
+  -O3              Also propagate constants after the second CSE.
+
+Two useful places to inspect the pipeline:
+
+  * In complex_phi.sy the values carried around the loop are i, S and S2.
+    In the optimized header each PHI selects an initial value from the
+    entry edge or an updated value from the latch. S2 changes on only some
+    paths: those paths need their own merges before the next iteration.
+  * In licm1.sy the remainder chain uses p and is guaranteed to execute
+    only after entering the loop. A guard evaluates the initial test
+    before the moved operations. The division by evil_p stays under its
+    additional condition. Test with zero trips and zero divisors to see
+    why invariance alone does not justify speculative evaluation.
+
+Graph and value contracts
+-------------------------
+* middleend/pass/analysis/cfg.cpp records all blocks, edges up to the
+  first terminator, and a separate DFS postorder of the reachable blocks.
+  An analysis query preserves IR ownership. Functions own blocks; blocks
+  own instructions; the operand factory interns values. The analysis
+  manager owns its cached results through type-specific deleters. Topology
+  changes and function destruction invalidate those results.
+* utils/dom_analyser.cpp uses iterative Lengauer-Tarjan with a virtual
+  root. The same algorithm on reversed edges supports multiple exits.
+  Results use original block numbers, including gaps. An immediate parent
+  of -1 means unreachable or directly under the virtual root. DomInfo
+  timestamps reachable subtrees for constant-time dominance queries.
+* ir_utils.h distinguishes definitions, data uses and branch targets.
+  A return value and a counted alloca's length are uses. PHI labels name
+  edges. Register replacements are function-local and transitive, while
+  inlining maps actual arguments and fresh names exactly once: caller
+  and callee register numbers may coincide.
+* mem2reg.cpp promotes fixed scalar entry allocations used exclusively by
+  type-matched direct loads and stores. Reads before the first local store
+  seed backward liveness; live iterated dominance frontiers receive PHIs.
+  A dominator walk maintains current bindings and undoes only changes made
+  by a completed subtree. Typed zero represents an unspecified initial
+  scalar value. Existing short-circuit and tensor PHIs survive renaming,
+  including operands defined on backedges visited later.
+* simplify_cfg.cpp owns unreachable removal, pruning PHI inputs by actual
+  edge, reducing self/copy PHIs and merging straight-line chains. A jump
+  block stays when bypassing it would give two inputs the same PHI label.
+  Unifying returns after propagation avoids repeatedly revisiting a large
+  exit PHI as the paths to individual returns become feasible.
+
+Value, memory and control flow
+------------------------------
+* cse.cpp indexes typed expressions in dominator preorder. Once the walk
+  leaves a leader's subtree, a new leader can replace it. Loads and calls
+  are outside this table. Integer identities preserve calls that produced
+  an otherwise dead operand; IEEE signed zero and NaN require distinct
+  treatment. reassociate.cpp reduces single-use linear expression trees
+  inside a block over Z/(2^32), rebuilding only cheaper expressions.
+* sccp.cpp tracks executable edges and SSA users. Each scalar can progress
+  from pending to constant to varying. An address can retain its object
+  identity after losing a precise offset. A priority queue processes
+  blocks in reverse postorder so forward paths usually arrive at a merge
+  before the first scan. Backedges still requeue affected blocks.
+* Memory facts are per base and linear offset. Missing information in a
+  reachable predecessor means unknown. A block joins each new output with
+  its previously published output. This monotone update matters when a
+  short-circuit call clobbers an array, a partial store restores one cell,
+  and nested loops revisit the merge in different orders. The original
+  failure is reproducible with differential seed 9; the small regression
+  is named "nested memory" in tests/lab4_test.py.
+* Index and data pages share storage on branches and whole tensor copies.
+  A full zero fill sets the default page. Writes through formal parameters
+  invalidate facts for other potentially overlapping parameters and
+  globals; a global write also invalidates parameter facts. A user call
+  can observe external memory and local objects passed to it. Tracking
+  relies on the SysY contract that an address cannot be stored as data.
+* dce.cpp marks observable effects, their data producers and controllers
+  from reverse dominance frontiers. An observed local allocation makes
+  its writers live. PHIs also depend on edge selection. A live PHI at a
+  counted loop exit needs the path that enters the loop, not necessarily
+  the number of iterations. Unused counted loops can disappear when every
+  latch advances the same induction variable toward an invariant limit
+  without wraparound. Other backedges and closed components preserve
+  possible divergence, including the tensor shape trap. A dead branch
+  keeps an existing edge closer to an exit; this avoids new PHI inputs.
+* licm.cpp groups natural loops by header and moves scalar dependencies in
+  dominator order. It splits entry edges and repairs PHIs when necessary.
+  The guarded path above handles integer division and remainder. Constant
+  address displacements stay near loads and stores for instruction selection.
+* inline.cpp expands already available leaves in source order. The limits
+  are 64 instructions per eligible callee and 256 cloned instructions per
+  caller. Recursive calls and residual stack allocations keep their frame.
+  Definitions remain callable. A unique return splices directly into the
+  caller's suffix; multiple returns use a continuation and a result PHI.
+
+Reproduction and results
+------------------------
+Linux x86-64, Debian 13, CMake 3.31.6, Ninja, Flex 2.6.4, Bison 3.8.2.
+Default build: GCC 14.2, C++23, RelWithDebInfo, warnings as errors.
+Execution: Clang/llvm-as 22.1.8 and the locally rebuilt x86 SysY runtime.
+
+  make test
+  python3 optimize_test.py
+  python3 tests/lab4_test.py
+  python3 tests/lab4_test.py --suite properties
+  python3 tests/lab4_differential.py --count 1024 --opt 0 1 2 3
+  python3 tests/lab4_differential.py --seed 9
+  for group in Basic Advanced; do
+      for level in 0 1 2; do
+          python3 test.py --stage=llvm --group="$group" --opt="$level"
+      done
+  done
+  python3 tests/lab4_test.py --functional 3
+
+The original test.py, optimize_test.py and testcase files are unchanged.
+The classroom optimization script covers five programs. The independent
+driver covers all 11, checks the scalar allocation and byte-size contracts
+and treats the actual process exit status as part of the output. The
+property cases additionally check IR structure and execute with Clang -O0.
+
+* 17/17 CTests passed in each configuration: GCC 14 C++23, GCC 16 C++20,
+  Clang 22 C++23 and Clang 19 C++17 with AddressSanitizer and UBSan.
+  The sanitized compiler also emitted all 211 supplied functional and
+  optimization programs at -O2; llvm-as-19 verified each module.
+* tests/dominance_test.cpp compares with vertex deletion on all directed
+  three-vertex graphs and root sets, then 500 seeded graphs, in both
+  directions (9,192 comparisons), plus an empty graph and a 100,000-node
+  cycle. tests/optimizer_ir_test.cpp exercises a sparse CFG with a dead
+  predecessor, an escaped scalar, an existing PHI and a dynamic alloca.
+* 100/100 Basic and 100/100 Advanced at each of -O0, -O1, -O2 and -O3:
+  800 compile/assemble/link/execute comparisons. The differential command
+  compared 1,024 seeded functions x ten input vectors x four levels =
+  40,960 results with independently compiled C under UBSan. Failure
+  artifacts and the exact batch command are retained for replay.
+
+Static counts over the same 200 functional programs, counting instruction
+lines in the emitted IR. A scalar alloca is a direct i32 or float slot.
+User calls target a function defined in the same module.
+
+  Level     IR instructions   Scalar allocas   Loads   Stores   User calls
+  -O0               112,713            4,443  30,836   12,961        1,305
+  -O1                48,571                0   5,795    4,134        1,302
+  -O2                53,896                0   6,563    4,624          802
+  -O3                53,896                0   6,563    4,624          802
+
+Inlining trades more static code for 500 fewer user call sites at -O2
+than at -O1. The late -O3 propagation is visible on the "integer
+coefficients" property:
+the terms in 3*x-(x+x+x) cancel and the resulting branch folds away.
+
+Representative wall-clock medians in milliseconds, including process
+startup and I/O. Both IR variants were compiled by Clang -O0 and executed
+on this host with the supplied inputs, checking output and status every
+time. Five runs per level, interleaved as 0,1,1,0,0,1,1,0,0,1.
+
+  Program       -O0 ms   -O1 ms     Change visible in the emitted IR
+  adce1        2960.41     2.13     Dead billion-trip loop removed; input retained
+  adce2         315.88    17.71     1,329 -> 18 instructions
+  cse1          804.13    28.39     1,448 -> 21 integer additions
+  licm1         209.95    74.27     Guarded invariant chain outside the cycle
+  complex_phi    25.94    17.87     29 loads + 19 stores -> 0; 23 PHIs
+
+The large scalar fixtures show the impact on the consumer of the IR:
+noloadstore shrank from 2,702,369 to 597 bytes and samebb from 2,021,769
+to 160,880 bytes. Startup dominates timings for very short programs.
+
+Compiler scaling on the same host
+---------------------------------
+Three-run medians for the complete -llvm -O1 invocation, including IR
+output. Peak RSS is from wait4 on the compiler process. Each IR file was
+assembled separately after timing. The comparisons use intermediate
+development builds to explain two design choices, rather than a speed
+comparison against the Lab3 compiler.
+
+* A wide join: read x, set a[0]=42 on a two-element zero-initialized
+  array, then inside while (1) emit N consecutive tests
+  "if (x == k) { r = 3*k; break; }" for k=0..N-1, with literal case
+  results, followed by "r=42; break;". Return r+a[0]. At 5,000 tests,
+  FIFO scheduling took 3.559 s versus 0.333 s with reverse postorder.
+  At 10,000 tests the final build took 0.832 s and 59.86 MiB.
+* A local table of 32,768 integers initialized with (37*i+17)%251,
+  followed by 2,048 tests "if (n%(i+2)==0)" for runtime n. Each arm
+  adds table[j] to s, with j=(19*i+3)%32768; the write variant then
+  stores i at (j+19)%32768. Indices and divisors are source literals.
+  Print s and return table[s%32768]%199. Sharing index pages as well
+  as data pages reduced peak RSS from 160.07 to 48.38 MiB on the read
+  variant and from 167.65 to 60.35 MiB on the write variant. Final
+  compile times were 0.618 s and 0.657 s, respectively.
+* On the original noloadstore and samebb sources the final compiler
+  took 0.456 s / 63.90 MiB and 0.145 s / 25.93 MiB respectively.
+
+Algorithm and engineering references
+------------------------------------
+These are conceptual references for the original implementation:
+
+* Lengauer and Tarjan, dominators: https://doi.org/10.1145/357062.357071
+* Cytron et al., SSA and control dependence:
+  https://research.ibm.com/publications/efficiently-computing-static-single-assignment-form-and-the-control-dependence-graph
+* Wegman and Zadeck, conditional constant propagation:
+  https://bears.ece.ucsb.edu/class/ece253/papers/wegman91.pdf
+* Clang forward worklist and the role of iteration order in convergence:
+  https://clang.llvm.org/doxygen/structclang_1_1ForwardDataflowWorklist.html
+  https://link.springer.com/chapter/10.1007/978-3-031-91121-7_4
+* LLVM PHI, integer, floating-point, memory and loop contracts:
+  https://llvm.org/docs/LangRef.html
+  https://llvm.org/docs/LoopTerminology.html
+  https://llvm.org/docs/Passes.html
+* Differential testing and tracking missed optimizations separately from
+  output correctness: https://www.research-collection.ethz.ch/items/8ca2ddd2-2513-42da-845a-92124bdb6863

@@ -103,8 +103,8 @@ ELF 头和 note 段；原 `0x90000000` 会让该工具链的静态链接产生�
 **测试范围说明：** CTest 检查命令行错误处理、文件路径含空格的词法输出、后端注册、
 源码重建运行库的输入输出以及关闭断言时的致命诊断。完整 WSL 环境还会检查三个
 链接辅助脚本和 `test.py` 的宿主/AArch64/RV64 链接、执行、答案比较路径。
-这些环境测试使用已知 IR/汇编输入，不代表各实验已完成；
-Lab2 保持原有词法和 AST 样例输出；Lab3 已接通 SysY 和 tensor 的 LLVM IR 路径。
+工具链环境测试使用已知 IR/汇编输入。Lab2 保持原有词法和 AST 样例输出；
+Lab3 已接通 SysY 和 tensor 的 LLVM IR 路径；Lab4 在此基础上优化同一份 IR。
 原生目标汇编仍属于后续后端实验。
 
 ### 2.运行你的样例程序
@@ -238,17 +238,39 @@ python3 test.py --stage=llvm --group=Advanced --opt=0
 
 ## Lab4. 中间代码优化
 
-需要阅读的代码：
+优化器直接改写中端的函数、基本块和指令。入口在 [optimize.cpp](middleend/pass/optimize.cpp)。
 
-- interfaces/middleend/pass.h : 优化Pass基类定义，后续创建新的pass均继承于它。
-- middleend/pass/analysis/analysis_manager.{h,cpp} : 中端分析管理器的类定义。
-- middleend/pass/analysis/cfg.{h,cpp} : 控制流图的类定义。控制流信息在中端优化中广泛使用。
-- middleend/pass/unify_return.{h,cpp} : 一个优化Pass示例。
+| 选项 | 行为 |
+| --- | --- |
+| 默认、`-O0` | 保留 Lab3 生成的 IR，便于对照 |
+| `-O`、`-O1` | 清理控制流，用 `mem2reg` 构造静态单赋值形式（SSA），执行公共子表达式消除、跨访存常量传播、统一返回、死代码消除、循环不变量外提和整数表达式重组 |
+| `-O2` | 在标量提升后增加有代码量预算的函数内联，再执行后续过程内优化 |
+| `-O3` | 在循环和整数优化后追加一轮稀疏条件常量传播（SCCP），清理新出现的常量分支 |
 
-需要阅读并编写的代码：
+```bash
+make test
+python3 optimize_test.py                    # 原课堂脚本
+python3 tests/lab4_test.py                 # 全部 11 个优化样例，IR 写入 test_output/
+python3 tests/lab4_test.py --functional 3  # 使用 -O3 执行 Basic 和 Advanced
+python3 tests/lab4_differential.py         # 生成程序，与独立编译的 C 版本对照
+python3 tests/lab4_differential.py --seed 9
 
-- middleend/pass/analysis/dominfo.{h.cpp} ：支配信息的类定义，你在进行mem2reg优化时需要建立支配树，完善此类。
-- 如果你要编写新的优化Pass，请在middleend/pass/目录下新建文件，参照unify_return_pass的方式，自行设计算法。
-- main.cpp ：在编译器主流程中执行你自行设计的优化Pass。
+for group in Basic Advanced; do
+    for level in 0 1 2; do
+        python3 test.py --stage=llvm --group="$group" --opt="$level"
+    done
+done
+```
 
-完成实验后，你的编译器生成的中间代码应符合优化后的模式；同时要保证testcase/functional/下原有的测试用例仍然正确。
+查看程序优化前后的变化，可用含循环和多路分支的 `complex_phi.sy`：
+
+```bash
+mkdir -p .temp
+bin/compiler -llvm -O0 testcase/optimize/mem2reg/complex_phi.sy -o .temp/before.ll
+bin/compiler -llvm -O1 testcase/optimize/mem2reg/complex_phi.sy -o .temp/after.ll
+diff -u .temp/before.ll .temp/after.ll
+```
+
+对比循环头的 `phi`：初次进入时取初值，下一轮取回边上的更新值。
+自动测试还覆盖数组别名、短路副作用、零次循环中的除法和动态张量形状检查。
+算法、实验数据及复现方法见 [Lab4 实现与验证](doc/ir-lab4.txt)。

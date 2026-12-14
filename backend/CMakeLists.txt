@@ -17,8 +17,8 @@ add_library(sysy_backend OBJECT
     targets/aarch64/dag/aarch64_dag_legalize.cpp
     targets/aarch64/isel/aarch64_dag_isel.cpp
     targets/aarch64/isel/aarch64_ir_isel.cpp
+    targets/aarch64/passes/combine.cpp
     targets/aarch64/passes/lowering/frame_lowering.cpp
-    targets/aarch64/passes/lowering/phi_elimination.cpp
     targets/aarch64/passes/lowering/stack_lowering.cpp
     targets/riscv64/dag/rv64_dag_legalize.cpp
     targets/riscv64/isel/rv64_dag_isel.cpp

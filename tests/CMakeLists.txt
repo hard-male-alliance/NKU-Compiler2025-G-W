@@ -23,6 +23,18 @@ target_link_libraries(registry_smoke PRIVATE sysy_options sysy_interfaces sysy_u
 add_dependencies(registry_smoke sysy_parser_generated)
 add_test(NAME backend-registration COMMAND registry_smoke)
 
+add_executable(register_allocator_test register_allocator_test.cpp)
+target_link_libraries(register_allocator_test PRIVATE sysy_options sysy_interfaces sysy_utils
+    sysy_frontend sysy_middleend sysy_backend)
+add_dependencies(register_allocator_test sysy_parser_generated)
+add_test(NAME lab5-register-allocation COMMAND register_allocator_test)
+set_tests_properties(lab5-register-allocation PROPERTIES TIMEOUT 30)
+
+add_executable(reciprocal_test reciprocal_test.cpp)
+target_link_libraries(reciprocal_test PRIVATE sysy_options)
+add_test(NAME lab5-signed-division COMMAND reciprocal_test)
+set_tests_properties(lab5-signed-division PROPERTIES TIMEOUT 10)
+
 # Explicit NDEBUG covers fatal TODO/ERROR semantics even in a Debug configuration.
 add_executable(diagnostic_smoke diagnostic_smoke.cpp)
 target_link_libraries(diagnostic_smoke PRIVATE sysy_options)

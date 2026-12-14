@@ -8,6 +8,7 @@ namespace BE::Targeting::RV64
     class InstrAdapter : public TargetInstrAdapter
     {
       public:
+        bool isCopy(BE::MInstruction* inst) const override;
         bool isCall(BE::MInstruction* inst) const override;
         bool isReturn(BE::MInstruction* inst) const override;
         bool isUncondBranch(BE::MInstruction* inst) const override;

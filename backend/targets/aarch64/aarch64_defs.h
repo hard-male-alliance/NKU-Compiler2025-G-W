@@ -4,6 +4,8 @@
 #include <backend/mir/m_defs.h>
 #include <backend/mir/m_instruction.h>
 #include <array>
+#include <deque>
+#include <initializer_list>
 #include <vector>
 #include <string>
 
@@ -29,8 +31,13 @@ namespace BE::AArch64
 #define A64_INSTS             \
     X(ADD, R, "add")          \
     X(SUB, R, "sub")          \
+    X(ADD_LSR, R, "add")      \
+    X(SUB_LSL, R, "sub")      \
     X(SDIV, R, "sdiv")        \
     X(MUL, R, "mul")          \
+    X(SMULL, R, "smull")      \
+    X(MADD, R, "madd")        \
+    X(MSUB, R, "msub")        \
     X(AND, R, "and")          \
     X(ORR, R, "orr")          \
     X(EOR, R, "eor")          \
@@ -41,7 +48,9 @@ namespace BE::AArch64
     X(MOVN, R, "movn")        \
     X(MOVK, R, "movk")        \
     X(UXTW, R2, "uxtw")       \
+    X(SXTW, R2, "sxtw")       \
     X(LA, R2, "la")           \
+    X(ADRP, R2, "adrp")       \
     X(CSET, R2, "cset")       \
     X(STP, P, "stp")          \
     X(LDP, P, "ldp")          \
@@ -50,6 +59,9 @@ namespace BE::AArch64
     X(STR, M, "str")          \
     X(CMP, R2, "cmp")         \
     X(B, L, "b")              \
+    X(BCOND, L, "b.cond")     \
+    X(CBZ, L, "cbz")          \
+    X(CBNZ, L, "cbnz")        \
     X(BEQ, L, "b.eq")         \
     X(BNE, L, "b.ne")         \
     X(BLT, L, "b.lt")         \
@@ -58,15 +70,19 @@ namespace BE::AArch64
     X(BGE, L, "b.ge")         \
     X(BL, SYM, "bl")          \
     X(RET, Z, "ret")          \
+    X(BRK, Z, "brk")          \
     X(FADD, R, "fadd")        \
     X(FSUB, R, "fsub")        \
+    X(FNEG, R2, "fneg")       \
     X(FMUL, R, "fmul")        \
     X(FDIV, R, "fdiv")        \
     X(FCMP, R2, "fcmp")       \
+    X(FCCMP, R, "fccmp")      \
     X(FMOV, R2, "fmov")       \
     X(SCVTF, R2, "scvtf")     \
     X(FCVTZS, R2, "fcvtzs")   \
     /* pseudo for RA */       \
+    X(INCOMING, M, "arg")     \
     X(FILOAD, Z, "fi_load")   \
     X(FISTORE, Z, "fi_store") \
     X(NOP, Z, "nop")
@@ -77,6 +93,28 @@ namespace BE::AArch64
         A64_INSTS
 #undef X
     };
+
+    // The low bit in the architectural encoding inverts the condition.
+    enum class Cond : uint8_t
+    {
+        EQ,
+        NE,
+        HS,
+        LO,
+        MI,
+        PL,
+        VS,
+        VC,
+        HI,
+        LS,
+        GE,
+        LT,
+        GT,
+        LE
+    };
+
+    inline Cond inverse(Cond cond) { return static_cast<Cond>(static_cast<unsigned>(cond) ^ 1u); }
+    const char* conditionName(Cond cond);
 
     enum class OpType
     {
@@ -97,25 +135,23 @@ namespace BE::AArch64
       public:
         Operator              op;
         std::vector<Operand*> operands;
+        DataType*             result = nullptr;  // ABI return register of BL/RET, null for void.
+        uint8_t               gprs   = 0;
+        uint8_t               fprs   = 0;
 
         Operand* fiop;  // FrameIndexOperand for lowering
         bool     use_fiops;
 
-        Instr(Operator o) : BE::MInstruction(BE::InstKind::TARGET), op(o), fiop(nullptr), use_fiops(false) {}
+        Instr(Operator o, std::initializer_list<Operand*> args = {})
+            : BE::MInstruction(BE::InstKind::TARGET), op(o), operands(args), fiop(nullptr), use_fiops(false)
+        {}
+        Instr(const Instr&)            = delete;
+        Instr& operator=(const Instr&) = delete;
 
         ~Instr()
         {
-            for (auto* operand : operands)
-            {
-                if (!operand) continue;
-                delete operand;
-                operand = nullptr;
-            }
-            if (fiop)
-            {
-                delete fiop;
-                fiop = nullptr;
-            }
+            for (auto* operand : operands) delete operand;
+            delete fiop;
         }
     };
 
@@ -199,29 +235,50 @@ namespace BE::AArch64
         return segments;
     }
 
-    inline bool fitsUnsignedImm12(int value) { return value >= 0 && static_cast<unsigned>(value) <= A64_IMM12_MASK; }
+    inline bool fitsUnsignedImm12(int64_t value) { return value >= 0 && value <= A64_IMM12_MASK; }
 
-    inline bool fitsUnsignedScaledOffset(int value, int scale)
+    inline bool fitsAddImm(int64_t value)
+    {
+        return fitsUnsignedImm12(value) || (value % 4096 == 0 && fitsUnsignedImm12(value / 4096));
+    }
+
+    inline bool fitsUnsignedScaledOffset(int64_t value, int scale)
     {
         if (scale <= 0) return false;
         if (value < 0) return false;
         if (value % scale != 0) return false;
-        return static_cast<unsigned>(value / scale) <= A64_IMM12_MASK;
+        return value / scale <= A64_IMM12_MASK;
     }
 
     class ImmeOperand : public Operand
     {
       public:
-        int value;
-        ImmeOperand(int val) : Operand(I32, Operand::Type::IMMI32), value(val) {}
+        int64_t value;
+        ImmeOperand(int64_t val) : Operand(I64, Operand::Type::IMMI64), value(val) {}
     };
+
+    class CondOperand : public Operand
+    {
+      public:
+        Cond cond;
+        explicit CondOperand(Cond c) : Operand(nullptr, Operand::Type::IMMI32), cond(c) {}
+    };
+
+    inline RegOperand*  r(Register reg) { return new RegOperand(reg); }
+    inline ImmeOperand* imm(int64_t value) { return new ImmeOperand(value); }
+    inline CondOperand* cc(Cond cond) { return new CondOperand(cond); }
+
+    using Sequence = std::deque<MInstruction*>;
+    void materialize(Sequence& out, Register dst, int64_t value);
+    void addOffset(Sequence& out, Register dst, Register base, int64_t offset, Register temp);
+    void memory(Sequence& out, Operator op, Register data, Register base, int64_t offset, Register temp);
 
     class MemOperand : public Operand
     {
       public:
         Register base;
-        int      offset;
-        MemOperand(Register b, int o) : Operand(PTR, Operand::Type::REG), base(b), offset(o) {}
+        int64_t  offset;
+        MemOperand(Register b, int64_t o) : Operand(PTR, Operand::Type::REG), base(b), offset(o) {}
     };
 
     class LabelOperand : public Operand
@@ -244,7 +301,7 @@ namespace BE::AArch64
         {
             Instr* inst = new Instr(Operator::MOVZ);
             inst->operands.push_back(dst);
-            inst->operands.push_back(new ImmeOperand(imi->value));
+            inst->operands.push_back(imi);
             inst->comment = comment;
             return inst;
         }
@@ -252,11 +309,11 @@ namespace BE::AArch64
         Operator movop;
 
         if (dst->dt->equal(src->dt))
-            movop = Operator::MOV;
+            movop = dst->dt->dt == DataType::Type::FLOAT ? Operator::FMOV : Operator::MOV;
         else if (dst->dt->equal(I64) && src->dt->equal(I32))
             movop = Operator::UXTW;
         else
-            TODO("Unsupported move operand types for %s to %s",
+            ERROR("Unsupported move operand types for %s to %s",
                 src->dt ? src->dt->toString().c_str() : "null",
                 dst->dt ? dst->dt->toString().c_str() : "null");
 

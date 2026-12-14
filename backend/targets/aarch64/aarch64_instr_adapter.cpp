@@ -1,67 +1,144 @@
 #include <backend/targets/aarch64/aarch64_instr_adapter.h>
 #include <backend/targets/aarch64/aarch64_defs.h>
-#include <debug.h>
+#include <iterator>
 
 namespace BE::Targeting::AArch64
 {
     using namespace BE::AArch64;
 
-    bool InstrAdapter::isCall(BE::MInstruction* inst) const { TODO("判断是否为调用指令"); }
-
-    bool InstrAdapter::isReturn(BE::MInstruction* inst) const { TODO("判断是否为返回指令"); }
-
-    bool InstrAdapter::isUncondBranch(BE::MInstruction* inst) const { TODO("判断是否为无条件跳转指令"); }
-
-    bool InstrAdapter::isCondBranch(BE::MInstruction* inst) const { TODO("判断是否为条件跳转指令"); }
-
-    int InstrAdapter::extractBranchTarget(BE::MInstruction* inst) const { TODO("从分支指令中提取目标基本块标签 ID"); }
-
-    void InstrAdapter::enumUses(BE::MInstruction* inst, std::vector<BE::Register>& out) const
+    namespace
     {
-        TODO("统计指令使用的寄存器，存入vector out中");
+        Operator opcode(MInstruction* inst)
+        {
+            return inst->kind == InstKind::TARGET ? static_cast<Instr*>(inst)->op : Operator::NOP;
+        }
+
+        // Target instructions put their destinations before all input operands.
+        size_t destinations(Operator op)
+        {
+            switch (op)
+            {
+                case Operator::STP:
+                case Operator::STR:
+                case Operator::CMP:
+                case Operator::FCMP:
+                case Operator::FCCMP: return 0;
+                case Operator::LDP: return 2;
+                default: return getOpInfoType(op) == OpType::L ? 0 : 1;
+            }
+        }
+
+        template <class Visit>
+        void explicitRegs(MInstruction* inst, bool defs, Visit visit)
+        {
+            if (inst->kind == InstKind::LSLOT && defs) return visit(static_cast<FILoadInst*>(inst)->dest);
+            if (inst->kind == InstKind::SSLOT && !defs) return visit(static_cast<FIStoreInst*>(inst)->src);
+            if (inst->kind != InstKind::TARGET) return;
+            auto& target = *static_cast<Instr*>(inst);
+            auto& ops    = target.operands;
+            // MOVK updates one halfword and preserves all the other bits of its destination.
+            const size_t count = destinations(target.op);
+            const size_t begin = defs || target.op == Operator::MOVK ? 0 : count;
+            const size_t end   = defs ? std::min(count, ops.size()) : ops.size();
+            for (size_t i = begin; i < end; ++i)
+            {
+                if (auto* reg = dynamic_cast<RegOperand*>(ops[i]))
+                    visit(reg->reg);
+                else if (auto* mem = dynamic_cast<MemOperand*>(ops[i]))
+                    visit(mem->base);
+            }
+        }
+
+        template <class Visit>
+        void implicitRegs(MInstruction* inst, bool defs, Visit visit)
+        {
+            const auto op = opcode(inst);
+            if (op != Operator::BL && op != Operator::RET) return;
+            auto& target = *static_cast<Instr*>(inst);
+            if (defs == (op == Operator::BL))
+            {
+                visit(PR::x30);
+                if (target.result) visit(Register(0, target.result));
+            }
+            if (defs || op != Operator::BL) return;
+            for (int i = 0; i < target.gprs; ++i) visit(Register(i, I64));
+            for (int i = 0; i < target.fprs; ++i) visit(Register(i, F32));
+        }
+    }  // namespace
+
+    bool InstrAdapter::isCopy(MInstruction* inst) const
+    {
+        auto op = opcode(inst);
+        if (op != Operator::MOV && op != Operator::FMOV) return false;
+        const auto& ops = static_cast<Instr*>(inst)->operands;
+        return ops[0]->dt == ops[1]->dt && dynamic_cast<RegOperand*>(ops[1]);
     }
 
-    void InstrAdapter::enumDefs(BE::MInstruction* inst, std::vector<BE::Register>& out) const
+    bool InstrAdapter::isCall(MInstruction* inst) const { return opcode(inst) == Operator::BL; }
+    bool InstrAdapter::isReturn(MInstruction* inst) const { return opcode(inst) == Operator::RET; }
+    bool InstrAdapter::isUncondBranch(MInstruction* inst) const { return opcode(inst) == Operator::B; }
+    bool InstrAdapter::isCondBranch(MInstruction* inst) const
     {
-        TODO("统计指令定义的寄存器，存入vector out中(可能为空集)");
+        const auto op = opcode(inst);
+        return op != Operator::B && getOpInfoType(op) == OpType::L;
     }
 
-    static void replaceOne(Operand* op, const BE::Register& from, const BE::Register& to)
+    int InstrAdapter::extractBranchTarget(MInstruction* inst) const
     {
-        if (auto* regOp = dynamic_cast<RegOperand*>(op))
-            if (regOp->reg == from) regOp->reg = to;
+        if (getOpInfoType(opcode(inst)) != OpType::L) return -1;
+        const auto& ops   = static_cast<Instr*>(inst)->operands;
+        auto*       label = ops.empty() ? nullptr : dynamic_cast<LabelOperand*>(ops.back());
+        return label ? label->targetBlockId : -1;
     }
 
-    // tip: 1.MemOperand 的 base 和 RegOperand 的 reg 都是寄存器，需要分别处理
-    //      2.注意不同指令的寄存器使用方式不同，个数也不相同，需要根据指令类型进行处理
-    //      3.定义寄存器可能为空集，需要根据指令类型进行处理
-    //      4.可以借助replaceOne函数实现
-    void InstrAdapter::replaceUse(BE::MInstruction* inst, const BE::Register& from, const BE::Register& to) const
+    void InstrAdapter::enumUses(MInstruction* inst, std::vector<Register>& out) const
     {
-        (void)replaceOne;
-        TODO("实现 replaceUse，替换指令中的使用寄存器，从from替换为to");
+        auto add = [&](Register reg) { out.push_back(reg); };
+        explicitRegs(inst, false, add);
+        implicitRegs(inst, false, add);
     }
 
-    void InstrAdapter::replaceDef(BE::MInstruction* inst, const BE::Register& from, const BE::Register& to) const
+    void InstrAdapter::enumDefs(MInstruction* inst, std::vector<Register>& out) const
     {
-        (void)replaceOne;
-        TODO("实现 replaceDef，替换指令中的定义寄存器，从from替换为to");
+        auto add = [&](Register reg) { out.push_back(reg); };
+        explicitRegs(inst, true, add);
+        implicitRegs(inst, true, add);
     }
 
-    void InstrAdapter::enumPhysRegs(BE::MInstruction* inst, std::vector<BE::Register>& out) const
+    void InstrAdapter::replaceUse(MInstruction* inst, const Register& from, const Register& to) const
     {
-        TODO("实现 enumPhysRegs");
+        explicitRegs(inst, false, [&](Register& reg) {
+            if (reg == from) reg = to;
+        });
+    }
+
+    void InstrAdapter::replaceDef(MInstruction* inst, const Register& from, const Register& to) const
+    {
+        explicitRegs(inst, true, [&](Register& reg) {
+            if (reg == from) reg = to;
+        });
+    }
+
+    void InstrAdapter::enumPhysRegs(MInstruction* inst, std::vector<Register>& out) const
+    {
+        auto add = [&](Register reg) {
+            if (!reg.isVreg) out.push_back(reg);
+        };
+        for (bool defs : {false, true})
+        {
+            explicitRegs(inst, defs, add);
+            implicitRegs(inst, defs, add);
+        }
     }
 
     void InstrAdapter::insertReloadBefore(
-        BE::Block* block, std::deque<BE::MInstruction*>::iterator it, const BE::Register& physReg, int frameIndex) const
+        Block* block, Sequence::iterator it, const Register& reg, int frameIndex) const
     {
-        TODO("实现 insertReloadBefore");
+        block->insts.insert(it, new FILoadInst(reg, frameIndex));
     }
 
-    void InstrAdapter::insertSpillAfter(
-        BE::Block* block, std::deque<BE::MInstruction*>::iterator it, const BE::Register& physReg, int frameIndex) const
+    void InstrAdapter::insertSpillAfter(Block* block, Sequence::iterator it, const Register& reg, int frameIndex) const
     {
-        TODO("实现 insertSpillAfter");
+        block->insts.insert(std::next(it), new FIStoreInst(reg, frameIndex));
     }
 }  // namespace BE::Targeting::AArch64

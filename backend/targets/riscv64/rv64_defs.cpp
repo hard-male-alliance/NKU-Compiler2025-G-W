@@ -22,6 +22,31 @@ namespace BE::RV64::PR
 
 namespace BE::RV64
 {
+    Operator loadOp(DataType* type)
+    {
+        if (type == F32) return Operator::FLW;
+        if (type == F64) return Operator::FLD;
+        return type == I32 ? Operator::LW : Operator::LD;
+    }
+
+    Operator storeOp(DataType* type)
+    {
+        if (type == F32) return Operator::FSW;
+        if (type == F64) return Operator::FSD;
+        return type == I32 ? Operator::SW : Operator::SD;
+    }
+
+    Instr* moveReg(Register dst, Register src)
+    {
+        // The integer fallback for a full fa0-fa7 file moves raw bits.
+        const bool toFloat   = dst.dt->dt == DataType::Type::FLOAT;
+        const bool fromFloat = src.dt->dt == DataType::Type::FLOAT;
+        if (!toFloat && !fromFloat) return createIInst(Operator::ADDI, dst, src, 0);
+        if (!toFloat) return createR2Inst(src.dt == F32 ? Operator::FMV_X_W : Operator::FMV_X_D, dst, src);
+        if (!fromFloat) return createR2Inst(dst.dt == F32 ? Operator::FMV_W_X : Operator::FMV_D_X, dst, src);
+        return createR2Inst(dst.dt == F32 ? Operator::FMV_S : Operator::FMV_D, dst, src);
+    }
+
     Label::Label(bool la) : lnum(0), is_data(false), is_hi(false), jmp_label(-1), seq_label(-1), is_la(la) {}
 
     Label::Label(std::string n, bool hi, bool la)
@@ -70,14 +95,11 @@ namespace BE::RV64
         return inst;
     }
 
-    Instr* createIInst_impl(Operator op, Register rd, Register rs1, Label /* label */, const std::string& comment)
+    Instr* createIInst_impl(Operator op, Register rd, Register rs1, Label label, const std::string& comment)
     {
-        Instr* inst   = new Instr();
-        inst->op      = op;
-        inst->rd      = rd;
-        inst->rs1     = rs1;
-        inst->comment = comment;
-        // TODO: Handle label for instruction
+        Instr* inst     = createIInst_impl(op, rd, rs1, 0, comment);
+        inst->label     = std::move(label);
+        inst->use_label = true;
         return inst;
     }
 
@@ -104,14 +126,11 @@ namespace BE::RV64
         return inst;
     }
 
-    Instr* createSInst_impl(Operator op, Register val, Register ptr, Label /* label */, const std::string& comment)
+    Instr* createSInst_impl(Operator op, Register val, Register ptr, Label label, const std::string& comment)
     {
-        Instr* inst   = new Instr();
-        inst->op      = op;
-        inst->rs1     = val;
-        inst->rs2     = ptr;
-        inst->comment = comment;
-        // TODO: Handle label for instruction
+        Instr* inst     = createSInst_impl(op, val, ptr, 0, comment);
+        inst->label     = std::move(label);
+        inst->use_label = true;
         return inst;
     }
 
@@ -127,7 +146,7 @@ namespace BE::RV64
         return inst;
     }
 
-    Instr* createUInst_impl(Operator op, Register rd, int imme, const std::string& comment)
+    Instr* createUInst_impl(Operator op, Register rd, int64_t imme, const std::string& comment)
     {
         Instr* inst   = new Instr();
         inst->op      = op;

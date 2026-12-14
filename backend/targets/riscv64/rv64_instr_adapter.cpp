@@ -6,60 +6,130 @@ namespace BE::Targeting::RV64
 {
     using namespace BE::RV64;
 
-    bool InstrAdapter::isCall(BE::MInstruction* inst) const { TODO("判断是否为调用指令"); }
-
-    bool InstrAdapter::isReturn(BE::MInstruction* inst) const { TODO("判断是否为返回指令"); }
-
-    bool InstrAdapter::isUncondBranch(BE::MInstruction* inst) const { TODO("判断是否为无条件跳转指令"); }
-
-    bool InstrAdapter::isCondBranch(BE::MInstruction* inst) const { TODO("判断是否为条件跳转指令"); }
-
-    int InstrAdapter::extractBranchTarget(BE::MInstruction* inst) const { TODO("从分支指令中提取目标基本块标签 ID"); }
-
-    void InstrAdapter::enumUses(BE::MInstruction* inst, std::vector<BE::Register>& out) const
+    namespace
     {
-        TODO("统计指令使用的寄存器，存入vector out中");
+        Instr* target(MInstruction* inst)
+        {
+            return inst->kind == InstKind::TARGET ? static_cast<Instr*>(inst) : nullptr;
+        }
+
+        bool zero(Register r) { return !r.isVreg && r.rId == 0; }
+
+        // The implicit ABI arguments of CALL are fixed and never rewritten.
+        // RET records its return-value use in rs2 (x0 for void).
+        template <class F>
+        void readOperands(MInstruction* inst, F visit)
+        {
+            if (inst->kind == InstKind::SSLOT) return visit(static_cast<FIStoreInst*>(inst)->src);
+            auto* i = target(inst);
+            if (!i) return;
+            switch (opType(i->op))
+            {
+                case OpType::R4: visit(i->rs3); [[fallthrough]];
+                case OpType::R:
+                case OpType::S:
+                case OpType::B: visit(i->rs2); [[fallthrough]];
+                case OpType::I:
+                case OpType::R2:
+                    visit(i->rs1);
+                    if (i->op == Operator::RET && !zero(i->rs2)) visit(i->rs2);
+                    break;
+                default: break;
+            }
+        }
+
+        template <class F>
+        void writeOperands(MInstruction* inst, F visit)
+        {
+            if (inst->kind == InstKind::LSLOT) return visit(static_cast<FILoadInst*>(inst)->dest);
+            if (auto* i = target(inst); i && !zero(i->rd)) visit(i->rd);
+        }
+    }  // namespace
+
+    bool InstrAdapter::isCopy(MInstruction* inst) const
+    {
+        auto* i = target(inst);
+        return i && i->isCopy();
     }
 
-    void InstrAdapter::enumDefs(BE::MInstruction* inst, std::vector<BE::Register>& out) const
+    bool InstrAdapter::isCall(MInstruction* inst) const
     {
-        TODO("统计指令定义的寄存器，存入vector out中(可能为空集)");
+        auto* i = target(inst);
+        return i && i->op == Operator::CALL;
     }
 
-    static void replaceReg(BE::Register& slot, const BE::Register& from, const BE::Register& to)
+    bool InstrAdapter::isReturn(MInstruction* inst) const
     {
-        if (slot == from) slot = to;
+        auto* i = target(inst);
+        if (!i) return false;
+        return i->op == Operator::RET || (i->op == Operator::JALR && zero(i->rd) && i->rs1 == PR::ra && i->imme == 0);
     }
 
-    void InstrAdapter::replaceUse(BE::MInstruction* inst, const BE::Register& from, const BE::Register& to) const
+    bool InstrAdapter::isUncondBranch(MInstruction* inst) const
     {
-        auto* ri = dynamic_cast<Instr*>(inst);
-        if (!ri) return;
-        replaceReg(ri->rs1, from, to);
-        replaceReg(ri->rs2, from, to);
+        auto* i = target(inst);
+        return i && i->op == Operator::JAL && zero(i->rd);
     }
 
-    void InstrAdapter::replaceDef(BE::MInstruction* inst, const BE::Register& from, const BE::Register& to) const
+    bool InstrAdapter::isCondBranch(MInstruction* inst) const
     {
-        auto* ri = dynamic_cast<Instr*>(inst);
-        if (!ri) return;
-        replaceReg(ri->rd, from, to);
+        auto* i = target(inst);
+        return i && opType(i->op) == OpType::B;
     }
 
-    void InstrAdapter::enumPhysRegs(BE::MInstruction* inst, std::vector<BE::Register>& out) const
+    int InstrAdapter::extractBranchTarget(MInstruction* inst) const
     {
-        TODO("统计该指令中出现的“物理寄存器，存入vector out中");
+        if (!isCondBranch(inst) && !isUncondBranch(inst)) return -1;
+        auto* i = target(inst);
+        return i->use_label ? i->label.jmp_label : static_cast<int>(i->imme);
+    }
+
+    void InstrAdapter::enumUses(MInstruction* inst, std::vector<Register>& out) const
+    {
+        readOperands(inst, [&](Register r) { out.push_back(r); });
+        if (!isCall(inst)) return;
+        auto* call = target(inst);
+        for (int n = 0; n < call->call_ireg_cnt; ++n) out.emplace_back(10 + n, I64);
+        for (int n = 0; n < call->call_freg_cnt; ++n) out.emplace_back(42 + n, F64);
+    }
+
+    void InstrAdapter::enumDefs(MInstruction* inst, std::vector<Register>& out) const
+    {
+        writeOperands(inst, [&](Register r) { out.push_back(r); });
+        if (isCall(inst)) out.push_back(PR::ra);
+    }
+
+    void InstrAdapter::replaceUse(MInstruction* inst, const Register& from, const Register& to) const
+    {
+        readOperands(inst, [&](Register& r) {
+            if (r == from) r = to;
+        });
+    }
+
+    void InstrAdapter::replaceDef(MInstruction* inst, const Register& from, const Register& to) const
+    {
+        writeOperands(inst, [&](Register& r) {
+            if (r == from) r = to;
+        });
+    }
+
+    void InstrAdapter::enumPhysRegs(MInstruction* inst, std::vector<Register>& out) const
+    {
+        size_t start = out.size();
+        enumUses(inst, out);
+        enumDefs(inst, out);
+        out.erase(std::remove_if(out.begin() + start, out.end(), [](Register r) { return r.isVreg; }), out.end());
     }
 
     void InstrAdapter::insertReloadBefore(
-        BE::Block* block, std::deque<BE::MInstruction*>::iterator it, const BE::Register& physReg, int frameIndex) const
+        Block* block, std::deque<MInstruction*>::iterator it, const Register& physReg, int frameIndex) const
     {
-        TODO("实现 insertReloadBefore");
+        block->insts.insert(it, new FILoadInst(physReg, frameIndex));
     }
 
     void InstrAdapter::insertSpillAfter(
-        BE::Block* block, std::deque<BE::MInstruction*>::iterator it, const BE::Register& physReg, int frameIndex) const
+        Block* block, std::deque<MInstruction*>::iterator it, const Register& physReg, int frameIndex) const
     {
-        TODO("实现 insertSpillAfter");
+        block->insts.insert(std::next(it), new FIStoreInst(physReg, frameIndex));
     }
 }  // namespace BE::Targeting::RV64

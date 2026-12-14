@@ -12,6 +12,7 @@
     X(J)  /* J rd tar */          \
     X(R2) /* R2 rd rs */          \
     X(R4) /* R4 rd rs1 rs2 rs3 */ \
+    X(Z)  /* no operands */       \
     X(CALL)
 
 #ifdef RV64_ENABLE_ZBA
@@ -55,6 +56,9 @@
     X(SLL, R, sll, 1)            \
     X(SRL, R, srl, 1)            \
     X(SRA, R, sra, 1)            \
+    X(SLLW, R, sllw, 1)          \
+    X(SRLW, R, srlw, 1)          \
+    X(SRAW, R, sraw, 1)          \
     X(AND, R, and, 1)            \
     X(OR, R, or, 1)              \
     X(XOR, R, xor, 1)            \
@@ -81,6 +85,7 @@
     X(SLTIU, I, sltiu, 1)        \
     X(JALR, I, jalr, 1)          \
     X(RET, I, ret, 1)            \
+    X(TRAP, Z, unimp, 1)         \
     X(LW, I, lw, 3)              \
     X(LD, I, ld, 3)              \
     X(FLW, I, flw, 2)            \
@@ -110,6 +115,8 @@
                                  \
     X(FMV_W_X, R2, fmv.w.x, 2)   \
     X(FMV_X_W, R2, fmv.x.w, 1)   \
+    X(FMV_D_X, R2, fmv.d.x, 2)   \
+    X(FMV_X_D, R2, fmv.x.d, 1)   \
     X(FCVT_S_W, R2, fcvt.s.w, 2) \
     X(FCVT_W_S, R2, fcvt.w.s, 4) \
     X(FMV_S, R2, fmv.s, 2)       \
@@ -261,6 +268,18 @@ namespace BE::RV64
 #undef X
     };
 
+    inline OpType opType(Operator op)
+    {
+#define X(name, type, _asm, latency) OpType::type,
+        static constexpr OpType types[] = {RV64_INSTS};
+#undef X
+        return types[static_cast<unsigned>(op)];
+    }
+
+    constexpr bool fitsI12(int64_t imm) { return imm >= -2048 && imm <= 2047; }
+    Operator       loadOp(DataType* type);
+    Operator       storeOp(DataType* type);
+
     struct OpInfo
     {
         std::string _asm;
@@ -292,22 +311,24 @@ namespace BE::RV64
     {
       public:
         Operator    op;
-        Register    rd, rs1, rs2;
-        int         imme;
+        Register    rd, rs1, rs2, rs3;
+        int64_t     imme;
         Label       label;
         bool        use_label;
         int         call_ireg_cnt, call_freg_cnt;
         std::string func_name;  // For call instructions
         int         ins_id;     // Instruction ID for register allocation
 
-        Operand* fiop;     // FrameIndexOperand for lowering
-        bool     use_ops;  // Whether ops array is used instead of imme/label
+        Operand* fiop;                 // FrameIndexOperand for lowering
+        bool     use_ops;              // Whether ops array is used instead of imme/label
+        bool     incomingArg = false;  // Offset is relative to SP on entry.
 
         Instr()
             : BE::MInstruction(BE::InstKind::TARGET),
               rd(0, BE::I64, false),
               rs1(0, BE::I64, false),
               rs2(0, BE::I64, false),
+              rs3(0, BE::I64, false),
               imme(0),
               label(),
               use_label(false),
@@ -318,7 +339,17 @@ namespace BE::RV64
               fiop(nullptr),
               use_ops(false)
         {}
+
+        ~Instr() override { delete fiop; }
+
+        bool isCopy() const
+        {
+            return (op == Operator::ADDI && imme == 0 && !fiop && !use_label) || op == Operator::FMV_S ||
+                   op == Operator::FMV_D;
+        }
     };
+
+    Instr* moveReg(Register dst, Register src);
 
     Instr* createRInst_impl(Operator op, Register rd, Register rs1, Register rs2, const std::string& comment = "");
     Instr* createR2Inst_impl(Operator op, Register rd, Register rs, const std::string& comment = "");
@@ -332,7 +363,7 @@ namespace BE::RV64
 
     Instr* createBInst_impl(Operator op, Register rs1, Register rs2, Label label, const std::string& comment = "");
 
-    Instr* createUInst_impl(Operator op, Register rd, int imme, const std::string& comment = "");
+    Instr* createUInst_impl(Operator op, Register rd, int64_t imme, const std::string& comment = "");
     Instr* createUInst_impl(Operator op, Register rd, Label label, const std::string& comment = "");
 
     Instr* createJInst_impl(Operator op, Register rd, Label label, const std::string& comment = "");

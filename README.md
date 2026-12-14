@@ -105,7 +105,8 @@ ELF 头和 note 段；原 `0x90000000` 会让该工具链的静态链接产生�
 链接辅助脚本和 `test.py` 的宿主/AArch64/RV64 链接、执行、答案比较路径。
 工具链环境测试使用已知 IR/汇编输入。Lab2 保持原有词法和 AST 样例输出；
 Lab3 已接通 SysY 和 tensor 的 LLVM IR 路径；Lab4 在此基础上优化同一份 IR。
-原生目标汇编仍属于后续后端实验。
+Lab5 将同一个中端模块直接编译为 RV64 和 AArch64 汇编；装有对应工具链时，CTest
+还会把本编译器的输出与 Linux 运行库链接并交给 QEMU 执行。
 
 ### 2.运行你的样例程序
 
@@ -115,7 +116,7 @@ Lab3 已接通 SysY 和 tensor 的 LLVM IR 路径；Lab4 在此基础上优化�
 ./bin/compiler -lexer -o "output_filename" [-O0] "input_filename" #词法分析
 ./bin/compiler -parser -o "output_filename" [-O0] "input_filename" #语法分析
 ./bin/compiler -llvm -o "output_filename" [-O0|-O1|-O2|-O3] "input_filename" #中间代码生成
-./bin/compiler -S -o "output_filename" [-O0|-O1|-O2|-O3] "input_filename" #目标代码生成
+./bin/compiler -S [-march riscv64|aarch64] -o "output_filename" [-O0|-O1|-O2|-O3] "input_filename" #目标代码生成
 
 # 使用gdb调试编译器，以词法分析为例
 gdb --args ./bin/compiler -lexer -o "output_filename" [-O0] "input_filename"
@@ -274,3 +275,51 @@ diff -u .temp/before.ll .temp/after.ll
 对比循环头的 `phi`：初次进入时取初值，下一轮取回边上的更新值。
 自动测试还覆盖数组别名、短路副作用、零次循环中的除法和动态张量形状检查。
 算法、实验数据及复现方法见 [Lab4 实现与验证](doc/ir-lab4.txt)。
+
+## Lab5. 后端代码生成
+
+`-S` 直接把中端 IR 转为机器中间表示（Machine IR，MIR），再做寄存器分配、栈帧处理和汇编输出。
+生成汇编只需本项目的编译器；交叉 GCC 和 QEMU 分别负责链接与执行。四档优化级别与 `-llvm` 一致。
+
+| 目标 | `-march` 名称 | Linux 调用约定 |
+| --- | --- | --- |
+| RISC-V 64 | `riscv64`（默认）、`riscv`、`rv64` | LP64D |
+| AArch64 | `aarch64`、`arm64`、`armv8` | AAPCS64 |
+
+沿用 Lab4 的 `complex_phi.sy`，对照两个架构怎样处理循环回边上的多路赋值：
+
+```bash
+make test
+mkdir -p .temp
+src=testcase/optimize/mem2reg/complex_phi.sy
+
+bin/compiler -S -O2 "$src" -o .temp/complex_phi.rv64.s
+bash rv2bin.sh .temp/complex_phi.rv64.s .temp/complex_phi.rv64
+qemu-riscv64 .temp/complex_phi.rv64
+
+bin/compiler -S -O2 -march aarch64 "$src" -o .temp/complex_phi.arm64.s
+bash arm2bin.sh .temp/complex_phi.arm64.s .temp/complex_phi.arm64
+qemu-aarch64 .temp/complex_phi.arm64
+```
+
+两份程序都应依次打印 `5400000`、`5399991`，退出码为 `0`。`-S` 也支持
+`-march=aarch64`；省略 `-o` 时标准输出可以直接送入汇编器。
+
+```bash
+ctest --preset default -R '^lab5-' --output-on-failure
+python3 test.py --stage riscv --group Basic --opt 0
+python3 test.py --stage arm --group Advanced --opt 2
+
+for arch in riscv64 aarch64; do
+    python3 tests/lab5_test.py --target "$arch" --functional  # 两组功能样例，默认跑 -O0 至 -O3
+    python3 tests/lab5_test.py --target "$arch" --optimize    # 11 个优化样例
+    python3 tests/lab5_test.py --target "$arch" --abi-sweep   # GCC 与 SysY 双向调用
+done
+python3 tests/lab5_differential.py --count 1024  # 与 Clang 独立编译的 C 程序对照
+python3 tests/lab5_differential.py --pressure    # 循环置换、递归、整数与浮点寄存器溢出
+```
+
+为 `tests/lab5_test.py` 指定 `--functional --case 'Advanced/70_*' --opt 2` 可单独重放一个功能用例。额外的
+`--stress` 模式测试长距离跳转和大栈帧；大栈帧用例为 QEMU 客体预留 10 GiB
+虚拟栈，仅访问少量页面。详见 [后端导览](backend/README.md) 和
+[Lab5 设计与实测](doc/backend-lab5.txt)。

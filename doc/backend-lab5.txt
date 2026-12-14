@@ -1,0 +1,263 @@
+Lab5: native RV64 and AArch64 code generation -- 2026-12-14
+==========================================================
+
+Scope and entry points
+----------------------
+Starting point: 03b568f (Lab3 tensors) plus the Lab4 optimizer described in
+ir-lab4.txt. The assignment in main.cpp and backend/README.md offers either
+direct instruction selection or a SelectionDAG. Both production targets use
+the direct route. The input is the same in-memory ME::Module that -llvm
+prints. Selection, register allocation and emission are C++ compiler passes.
+Cross assemblers, linkers and QEMU are external consumers of the output.
+
+  -S [-march riscv64|riscv|rv64]        Linux RV64, hard float, LP64D
+  -S -march aarch64|arm64|armv8         Linux AArch64, AAPCS64
+
+-march=NAME is also accepted. Without -o, assembly goes to stdout and
+the CLI status goes to stderr. -O0, -O/-O1, -O2 and -O3 select the same
+middle-end pipelines as -llvm. Every level gets native instruction selection.
+
+The registered targets in backend/targets/{riscv64,aarch64} run:
+
+  DirectISel -> FrameLowering -> [AArch64 combine] -> LinearScanRA
+             -> StackLowering -> MCodeGen::emitELF
+
+The target registry owns factories and their instances. BE::Module owns
+functions and global objects; functions own blocks, blocks own instructions.
+The selector borrows the middle-end objects. A new function gets a fresh
+binding table and PHI edge map. Each allocator receives its target's adapter
+directly. The default allocator still accepts the original adapter setter.
+
+Selection and SSA destruction
+-----------------------------
+backend/isel/direct_isel.cpp scans reachable blocks for uses, local objects,
+outgoing stack requirements, immediate GEP offsets and PHI inputs. It then
+selects instructions in reverse postorder. A register may be requested by a
+backedge before its definition is selected. Interning a function-local binding
+on first request makes either order valid. Global addresses are cached inside
+a block. A fixed alloca becomes a frame object, not a pointer kept live from
+entry to the last access. Constant GEP chains carry a byte offset; a dynamic
+index uses signed scaling in the 64-bit address calculation. Single-use
+comparisons immediately preceding their branch can feed that branch directly.
+
+backend/isel/phi_elimination.cpp groups transfers by (from, to), never by
+destination block alone. The transfer executes on the incoming edge. An
+unconditional predecessor emits it before the jump. A conditional predecessor
+uses a separate edge block when a transfer is required. The source IR stays
+intact, and the allocator sees explicit machine branches and ordinary moves.
+
+For (x,y,z) <- (y,x,x), z must first receive old x. A destination whose old
+value has zero readers can be overwritten immediately. Each emitted copy
+releases one read. Once the ready list is empty, the remaining moves form
+disjoint cycles: one temporary per cycle suffices. For the example the final
+sequence is z <- x; t <- x; x <- y; y <- t. Literal writes also wait for old
+readers. The integrated integer and floating rotations test this on backedges.
+
+Values and target operations
+----------------------------
+* The source language uses i32 and binary32, with predicates carried in
+  integer registers, 64-bit pointers and i64 memory lengths. RV64 word
+  operations keep i32 results sign-extended. AArch64 preserves W/X and S/D
+  operand views. FP-to-integer conversions truncate towards zero. Ordered
+  and unordered comparisons distinguish NaN, including comparisons against
+  zero; a zero bit pattern and negative zero stay distinct in static data.
+* Signed remainder uses the dividend's sign. An equality test of a sole-use
+  x % (+/-2^k) against zero may test the low bits. A materialized result
+  instead uses the rounded quotient. For positive non-power-of-two d,
+  backend/isel/division.h finds p = 2^k and m = ceil(p/d) satisfying
+  0 < m*d-p <= p/2^31. For i32 x the exact signed 64-bit product gives
+  trunc(x/d) = floor(m*x/p) + (x < 0). The negative correction includes
+  exact multiples. Powers of two use a sign-dependent bias before shifting.
+  Floating division becomes multiplication only for a normal power of two
+  whose reciprocal is also exactly representable and normal.
+* backend/targets/aarch64/passes/combine.cpp recognizes adjacent single-use
+  integer multiply/add or subtract, scaled array accesses, low-page symbol
+  displacements and zero stores before allocation. Floating multiply and
+  addition keep separate roundings. RV64 uses native word shifts, immediate
+  ALU operations and direct integer compare-and-branch forms.
+* The common ELF writer puts zero objects in .bss and emits consecutive
+  zeros as runs. llvm.memset and llvm.memmove use the three libc arguments.
+  llvm.trap, stacksave and stackrestore become target operations. This
+  preserves Lab3's shape checks, caller-owned tensor results and bounded
+  expression lifetime through nested calls.
+
+Calling convention, allocation and the frame
+--------------------------------------------
+backend/isel/calling_convention.h is shared by caller and callee. Named
+scalar arguments have separate cursors for eight integer and eight floating
+registers. After fa7, LP64D can transfer raw float bits via an integer
+register; AAPCS64 passes the next float on the stack. Stack entries advance
+by eight bytes in argument order. The caller fills stack locations before
+fixed register moves. The callee captures live register arguments, then
+loads stack arguments at first use in the entry block or before its exit.
+This keeps a wide signature from making every incoming value live at once.
+
+backend/ra/linear_scan.cpp numbers reads at 2i and writes at 2i+1. A dying
+source can share a destination. An exposed use propagates backwards over
+predecessors to the last reaching definition, covering intervening empty
+blocks and loops. Half-open segments retain lifetime holes. Fixed arguments
+and return registers occupy the same interval maps as allocated values.
+Physical identity is (bank, number); virtual identities have their own
+namespace. A W write conflicts with the corresponding X view, while a
+same-numbered S register is independent. A call position inside a segment
+requires a preserved register or a spill. Copy hints prefer an available
+partner. When pressure forces a choice, the allocator can evict a cheaper
+interval, weighting loop uses more heavily. Each virtual gets one location
+for all its segments. Spill slots are recycled by final end and width.
+Dedicated scratch registers can reuse a reload within a block until the
+temporary is repurposed or a call clobbers it.
+
+  low addresses                                               high addresses
+  outgoing arguments | locals | spills | saved registers || incoming arguments
+  ^ fixed frame base                                    ^ caller's SP
+
+In backend/mir/m_frame_info.h the first two regions determine local offsets
+before allocation. The latter two frame regions are appended afterwards.
+Both passes use the same local order, keeping small objects near the base.
+Post-RA saves the full ABI-preserved width and the link register as needed.
+Large frames allocate the save area before lowering SP by the remaining
+size. RV64 uses a 4 KiB signed-offset window; AArch64 can reuse a 16 KiB
+window for large frame accesses. Byte counts and displacements are 64-bit.
+
+SP remains 16-byte aligned. Dynamic alloca anchors the fixed frame in
+s0/fp or x29. For outgoing size A, let S be SP before a dynamic allocation
+of B aligned bytes. Set SP = S-B and return SP+A. The new data occupies
+[S-B+A, S+A); the call area [S-B, S-B+A) is free for nested calls. Older
+temporaries start at or above S+A. Restoring S drops this temporary.
+
+Layout experiment
+-----------------
+backend/mir/m_layout.cpp works after self-copy removal. It resolves chains
+of jump-only blocks while retaining a self-loop for a cycle. The first
+depth-first trace prototype pushed short exits far from their tests. On
+Basic/94_linked_list.sy at -O0, it introduced 921 expanded RV64 branches.
+Reverse postorder instead keeps the two arms before their join; private
+single-successor arms are favored. Where test/body/latch/exit are contiguous,
+the test may follow the latch. Entry still tests first, and the backedge
+falls through to the test. A 16,384-trip adce2 run (input "127 16384")
+executed 16,383 fewer instructions in main on each target, measured with
+QEMU -one-insn-per-tb -d exec,nochain filtered to the symbol's nm -S range.
+
+The emitter bounds displacements using the maximum size of each expansion.
+An out-of-range condition inverts around a longer jump. RV64 can use an
+AUIPC/JALR pair; AArch64 can use B or ADRP/ADD/BR. Block labels retain
+the program's original IDs, including gaps and new edge blocks.
+
+Comparison on all 200 functional programs. Each entry counts assembly
+opcode lines including pseudos, before assembly. Control: retain original
+block order and explicit targets, with the same fallthrough handling.
+
+  Target        Level    Instructions: control -> chosen    Unconditional jumps
+  RV64          O0                 145490 -> 143355             5079 -> 3001
+  RV64          O2                  74512 ->  71264             9055 -> 5807
+  AArch64       O0                 128597 -> 127182             4351 -> 2993
+  AArch64       O2                  70488 ->  68344             7957 -> 5813
+
+On complex_phi.sy at -O2 both targets go from 30 unconditional jumps to 9.
+With layout held fixed, enabling AArch64 combine reduces the -O2 corpus
+from 76,522 instructions to 68,344. With the supplied 68_full_conn input,
+the model function goes from 1,090 to 845 static instructions and 6,378
+to 4,908 executed instructions using the same filtered QEMU trace method.
+
+Verification and performance
+----------------------------
+Host: Debian 13 x86-64 VM, CMake 3.31.6, Ninja 1.12.1, Flex 2.6.4 and
+Bison 3.8.2. Linux cross GCC 14.2.0, binutils 2.44, glibc 2.41, QEMU
+user 10.0.13. Default compiler: GCC 14.2 C++23 RelWithDebInfo (-O2),
+SHA-256 8dc27fe863c39319c69028e74c15eb71a4e3ba0b1317766253d16625572800bc.
+CTest passed 23/23 on that build, Clang 22.1.8 C++23, GCC 16.2 C++20 and
+Clang 19.1.7 C++17 with ASan+UBSan (-O1, -fno-omit-frame-pointer,
+-fno-sanitize-recover=all). The instrumented compiler also emitted all
+211 fixtures x four levels x two architectures; Clang's integrated assembler
+accepted all 1,688 results, with --target=<arch>-linux-gnu (plus
+-march=rv64gc -mabi=lp64d on RV64).
+
+Run from the root with rebuilt Linux runtimes and cross tools on PATH:
+
+  make test
+  for arch in riscv64 aarch64; do
+      python3 tests/lab5_test.py --target "$arch" --functional
+      python3 tests/lab5_test.py --target "$arch" --optimize
+      python3 tests/lab5_test.py --target "$arch" --abi-sweep
+      python3 tests/lab5_test.py --target "$arch" --stress
+  done
+  python3 tests/lab5_differential.py --count 1024
+  python3 tests/lab5_differential.py --pressure --count 48
+
+* Basic + Advanced: 1,600/1,600 executions with matched output and exit
+  code. The original test.py ran both groups for stages riscv and arm at
+  levels 0/1/2; lab5_test.py ran level 3. Optimizer fixtures: 88/88.
+* The default smoke suite includes mixed 81-argument GCC/SysY calls,
+  preserved 64-bit integer and floating sentinels, short circuiting,
+  rotations, dynamic tensor expressions, matrix multiplication and a shape
+  trap. The ABI sweep uses seeds 46399 and 9423: 405 mixed signatures plus
+  one with 2,072 arguments, across two targets and four levels, 3,248
+  checks. A weak SysY stub and a strong GCC definition exercise both
+  directions, so an identical mistake in the caller and callee is visible.
+* --case arithmetic runs tests/native_arithmetic.c against the emitted
+  operations. Per target and level: 4,445 inputs x 387 signed divisors
+  (quotient and remainder), 32 divisibility masks per input, and 3,072
+  floating bit patterns x (564 scales plus negation). Non-NaN results are
+  compared bitwise, including signed zero and subnormal values.
+* Differential checks use a separate Clang -O0 C executable with UBSan
+  and -ffp-contract=off. The Lab4 generator yields 81,920 comparisons;
+  48 additional functions with 34-103 live values per bank, wide cyclic
+  copies, recursion and nested loops add 6,528. Use --seed N to replay.
+* --stress uses a loop with 36,000 dependent updates and zero/one/two
+  trips. At -O2 compute spans 1,512,022 bytes on RV64 and 1,584,020 on
+  AArch64. Three other cases exercise both ends of local arrays of 2^29+89,
+  2^30+49 and 2^31-17 ints under a sparse 10 GiB QEMU stack. All 32
+  builds and 72 runs passed. --case far-branches selects only the loop.
+
+Compilation latency (ms) includes process startup, parsing through assembly
+printing: one process per input, -S -o /dev/null, pinned to vCPU 15, one
+pass over all levels and targets in shuffled order (seed 56372).
+
+  Suite          Target       Invocations     Median       p95       Max
+  Functional     RV64                800       4.30      18.37    372.18
+  Functional     AArch64             800       4.36      21.02    367.82
+  Optimize       RV64                 44       8.66     509.09    569.26
+  Optimize       AArch64              44       6.99     528.22    728.15
+
+Integer constant division experiment: same -O2 compiler with the signed
+divideWord (RV64) or divide (AArch64) selection disabled in the control;
+keep the low-bit divisibility rule in both. Use the supplied sources and
+scale only the run-time trip count in a private stdin buffer: zero-based
+word 1 of adce2 to 10M, word 35 of licm1 to 20M, word 0 of cse1 to 10M.
+One warm-up and nine interleaved pairs in shuffled order (seed 31), pinned
+vCPUs 11 and 13. Medians in ms include QEMU startup; outputs and exit
+codes matched. These are emulation results, not native hardware timings.
+
+  Kernel            RV64 control -> selected     AArch64 control -> selected
+  adce2                 437.43 -> 120.85               560.33 -> 144.46
+  licm1                 456.68 -> 203.87               539.58 -> 251.89
+  cse1                  223.04 -> 101.09               260.87 -> 114.82
+
+Trade-off: this grows total RV64 .text on the functional corpus from
+258,236 to 261,120 bytes (+1.12%, GNU size -A on objects). The AArch64
+adce2 main/func symbols grow from 116 to 148 bytes. Exact floating-point
+reciprocals are a separate target latency choice. In the repeated kernel
+x=(x+y)/2; y=(y+x)/2+0.125, llvm-mca 22 for 1,000 loop bodies modeled
+26,003 -> 12,003 cycles on Neoverse N1 and 78,002 -> 34,002 on SiFive U74.
+QEMU timings for 76_light2d overlapped (three interleaved pairs), so this
+model result is specific to the target scheduling models.
+
+Design references
+-----------------
+Architecture and algorithm references; the implementation is original.
+* https://riscv-non-isa.github.io/riscv-elf-psabi-doc/ -- LP64D scalar
+  classification, saved registers, stack alignment and relocation ranges.
+* https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
+  -- AAPCS64 sections 6.1, 6.4 and 6.8, especially the V8-V15 low halves.
+* https://llvm.org/docs/CodeGenerator.html and https://arxiv.org/abs/2505.22610
+  -- target-independent staging and direct adaptation to existing SSA.
+* https://doi.org/10.1109/CGO.2009.19 -- SSA destruction and copy cycles.
+* https://ssw.jku.at/Research/Papers/Wimmer05/ and
+  https://cfallin.org/blog/2022/06/09/cranelift-regalloc2/ -- lifetime holes,
+  fixed constraints, per-register occupancy and independent replay.
+* https://arxiv.org/abs/2012.12369 and https://llvm.org/docs/LangRef.html
+  -- reciprocal error bounds and the single-rounding floating environment.
+* https://arxiv.org/abs/1809.04676 -- fallthrough versus branch locality;
+  this project uses static topology and ISA reach rather than profile data.
+* https://www.st.cs.uni-saarland.de/publications/details/lindig-aadebug-2005/
+  -- randomized checking across a separately compiled calling boundary.

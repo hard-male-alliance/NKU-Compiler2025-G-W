@@ -10,6 +10,7 @@ add_library(sysy_middleend OBJECT
     pass/analysis/dominfo.cpp
     pass/ir_utils.cpp
     pass/mem2reg.cpp
+    pass/sccp.cpp
     pass/simplify_cfg.cpp
     pass/unify_return.cpp
     visitor/codegen/ast_codegen.cpp

@@ -10,6 +10,7 @@ add_library(sysy_middleend OBJECT
     pass/analysis/dominfo.cpp
     pass/cse.cpp
     pass/dce.cpp
+    pass/inline.cpp
     pass/ir_utils.cpp
     pass/licm.cpp
     pass/mem2reg.cpp

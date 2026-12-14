@@ -80,6 +80,7 @@ int main(int argc, char** argv)
                 return 1;
             }
         }
+        else if (arg.rfind("-march=", 0) == 0) { march = arg.substr(7); }
         else if (arg == "-O" || arg == "-O1") { optimizeLevel = 1; }
         else if (arg == "-O0") { optimizeLevel = 0; }
         else if (arg == "-O2") { optimizeLevel = 2; }
@@ -95,7 +96,8 @@ int main(int argc, char** argv)
     if (inputFile.empty())
     {
         cerr << "Error: No input file specified" << endl;
-        cerr << "Usage: " << argv[0] << " [-lexer|-parser|-llvm|-S] [-o output_file] input_file [-O]" << endl;
+        cerr << "Usage: " << argv[0]
+             << " [-lexer|-parser|-llvm|-S] [-march riscv64|aarch64] [-o output_file] input_file [-O0..-O3]" << endl;
         return 1;
     }
 
@@ -110,10 +112,12 @@ int main(int argc, char** argv)
         outStream = &outFile;
     }
 
-    cout << "Input file: " << inputFile << endl;
-    cout << "Step: " << step << endl;
-    cout << "Output: " << (outputFile.empty() ? "standard output" : outputFile) << endl;
-    cout << "Optimize level: " << optimizeLevel << endl;
+    // Keep assembly piped directly to a cross assembler free of CLI banners.
+    auto& status = step == "-S" && outputFile.empty() ? cerr : cout;
+    status << "Input file: " << inputFile << endl;
+    status << "Step: " << step << endl;
+    status << "Output: " << (outputFile.empty() ? "standard output" : outputFile) << endl;
+    status << "Optimize level: " << optimizeLevel << endl;
 
     ifstream       in(inputFile);
     istream*       inStream = &in;
@@ -327,45 +331,8 @@ int main(int argc, char** argv)
             goto cleanup_ast;
         }
 
-        /*
-         * Lab 5: 后端代码生成
-         *
-         * 从这里开始进入后端。请先阅读 `backend/README.md` 了解后端目录结构、流水线与各阶段职责
-         * （指令选择 → 帧降低 → 寄存器分配 → 栈降低）。
-         *
-         * 后端的“主流程入口”不在此文件，而在各目标架构的 Target 类：
-         * - AArch64: `backend/targets/aarch64/aarch64_target.cpp` 的 `AArch64Target::runPipeline`
-         * - RISC-V:  `backend/targets/riscv64/rv64_target.cpp` 的 `RV64::Target::runPipeline`
-         * main 中通过 `BE::Targeting::TargetRegistry::getTarget(march)` 获取具体后端实例，
-         * 然后调用 `target->runPipeline(&m, &backendModule, outStream)` 串起后续步骤。
-         *
-         * 关于 `BE::Targeting::TargetRegistry`：
-         * - 作用：维护“目标字符串 → Target 工厂/实例”的全局注册表，作为后端选择与复用的入口。
-         * - 注册：各架构在其 target 源文件内通过静态构造注册工厂函数，例如：
-         *   AArch64 在 `aarch64_target.cpp` 中注册 "aarch64"/"armv8"；
-         *   RISC‑V 在 `rv64_target.cpp` 中注册 "riscv64"/"riscv"/"rv64"。
-         * - 获取：使用命令行 `-march` 的字符串（默认 "riscv64"）调用 `getTarget(march)`：
-         *     `auto* tgt = BE::Targeting::TargetRegistry::getTarget(march);`
-         *   若已创建过则返回缓存实例，否则通过对应工厂创建并缓存；找不到则返回 `nullptr`。
-         *
-         * 主要任务：
-         * - 选择并完成你的指令选择（DAG ISel 或直接 IR→MIR），产出包含 FrameIndex 等抽象的 MIR；
-         * - 在 AArch64/RV64 的 `runPipeline` 内按 README.md 给出的顺序串起各 Pass；
-         *
-         * 补充说明：
-         * - 项目根目录下提供了 arm2bin.sh 和 rv2bin.sh 脚本，可以用于将 AArch64 和 RISC-V 的汇编代码转换为二进制文件。
-         *     默认输入为 `test.s`，输出为 `test.bin`，可通过命令行参数修改。
-         * - 关于后端调试，请同学们善用 gdb 工具。arm2bin.sh 和 rv2bin.sh 脚本中已经添加了 -g 选项，可以生成调试信息。
-         *     随后，你可以使用 gdb-multiarch 工具来调试 AArch64 和 RISC-V 的程序。具体启动示例如下：
-         *     ```bash
-         *     qemu-riscv64 -g {port} {exec} &      // {port} 为调试端口，{exec} 为可执行文件，& 表示后台运行
-         *                                          // 如 `qemu-riscv64 -g 1234 test.bin &`
-         *                                          // 当然不加 & 也可以，新开一个终端运行 gdb 就行
-         *     gdb-multiarch {exec}
-         *     (gdb) target remote:{port}
-         *     ```
-         *     gdb 的使用相信大家在 OS 课上已经有所了解，这里就略过。
-         */
+        // Lab 5: both targets select MIR directly from the same optimized module.
+        // Target registration, lowering and the ELF emitter are described in backend/README.md.
         BE::Module backendModule;
         auto*      tgt = BE::Targeting::TargetRegistry::getTarget(march);
         if (!tgt)

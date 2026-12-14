@@ -1,5 +1,17 @@
 find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
 
+# Compare forward and reverse dominance with an independent reachability oracle.
+add_executable(dominance_test dominance_test.cpp)
+target_link_libraries(dominance_test PRIVATE sysy_options sysy_utils)
+add_test(NAME lab4-dominance COMMAND dominance_test)
+set_tests_properties(lab4-dominance PROPERTIES TIMEOUT 30)
+
+add_executable(optimizer_ir_test optimizer_ir_test.cpp)
+target_link_libraries(optimizer_ir_test PRIVATE sysy_options sysy_interfaces sysy_utils sysy_frontend sysy_middleend)
+add_dependencies(optimizer_ir_test sysy_parser_generated)
+add_test(NAME lab4-ir COMMAND optimizer_ir_test)
+set_tests_properties(lab4-ir PROPERTIES TIMEOUT 10)
+
 # Exercise the rebuilt C runtime through an executable, not just archive creation.
 add_executable(runtime_smoke runtime_smoke.c)
 target_link_libraries(runtime_smoke PRIVATE sysy_runtime)
@@ -83,4 +95,16 @@ if(SYSY_TEST_CLANG)
             --compiler "$<TARGET_FILE:compiler>" --work-dir "${PROJECT_SOURCE_DIR}/.temp"
             --clang "${SYSY_TEST_CLANG}" --runtime "$<TARGET_FILE:sysy_runtime>")
     set_tests_properties(lab3-tensor-journey PROPERTIES TIMEOUT 90)
+
+    if(SYSY_TEST_LLVM_AS)
+        set(lab4_verifier --llvm-as "${SYSY_TEST_LLVM_AS}")
+    endif()
+    foreach(suite IN ITEMS fixtures properties)
+        add_test(NAME lab4-${suite}
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/lab4_test.py"
+                --suite "${suite}" --compiler "$<TARGET_FILE:compiler>"
+                --clang "${SYSY_TEST_CLANG}" --runtime "$<TARGET_FILE:sysy_runtime>"
+                --output-dir "${CMAKE_CURRENT_BINARY_DIR}/lab4-${suite}" ${lab4_verifier})
+        set_tests_properties(lab4-${suite} PROPERTIES TIMEOUT 90)
+    endforeach()
 endif()

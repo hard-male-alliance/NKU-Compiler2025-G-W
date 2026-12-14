@@ -52,7 +52,8 @@ set_target_properties(compiler PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BI
 
 # Only the compatibility target publishes into bin; normal builds stay isolated.
 add_custom_target(legacy-compiler
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${PROJECT_SOURCE_DIR}/bin"
+    # The classroom optimize_test.py expects its output directory to exist.
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${PROJECT_SOURCE_DIR}/bin" "${PROJECT_SOURCE_DIR}/test_output"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "$<TARGET_FILE:compiler>" "${PROJECT_SOURCE_DIR}/bin/$<TARGET_FILE_NAME:compiler>"
     DEPENDS compiler sysy_runtimes

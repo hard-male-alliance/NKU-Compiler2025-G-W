@@ -20,7 +20,7 @@ namespace BE
 
     Register getVReg(DataType* dt)
     {
-        static uint32_t vreg_count = 0;
+        static thread_local uint32_t vreg_count = 0;
         return Register(vreg_count++, dt, true);
     }
 

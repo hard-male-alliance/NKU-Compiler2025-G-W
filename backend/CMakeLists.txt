@@ -3,6 +3,8 @@ add_library(sysy_backend OBJECT
     common/cfg.cpp
     common/cfg_builder.cpp
     dag/dag_builder.cpp
+    isel/direct_isel.cpp
+    isel/phi_elimination.cpp
     mir/m_codegen.cpp
     mir/m_defs.cpp
     ra/linear_scan.cpp

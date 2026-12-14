@@ -25,6 +25,15 @@ namespace BE
       public:
         std::vector<Function*>       functions;
         std::vector<GlobalVariable*> globals;
+
+        Module()                         = default;
+        Module(const Module&)            = delete;
+        Module& operator=(const Module&) = delete;
+        ~Module()
+        {
+            for (auto* func : functions) delete func;
+            for (auto* global : globals) delete global;
+        }
     };
 }  // namespace BE
 

@@ -12,15 +12,19 @@ namespace BE
       public:
         std::string                name;
         std::vector<Register>      params;
+        std::vector<bool>          usedParams;
         std::map<uint32_t, Block*> blocks;
 
-        int                        stackSize     = 0;
-        bool                       hasStackParam = false;
-        int                        paramSize     = 0;
+        int64_t                    stackSize       = 0;
+        bool                       hasStackParam   = false;
+        bool                       hasDynamicStack = false;
+        int                        paramSize       = 0;
         std::vector<MInstruction*> allocInsts;
         MFrameInfo                 frameInfo;
 
       public:
+        bool paramUsed(size_t i) const { return usedParams.empty() || usedParams[i]; }
+
         Function(const std::string& name)
             : name(name), params(), blocks(), stackSize(0), hasStackParam(false), paramSize(0), frameInfo()
         {}

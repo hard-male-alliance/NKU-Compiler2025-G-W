@@ -14,6 +14,7 @@ add_library(sysy_middleend OBJECT
     pass/ir_utils.cpp
     pass/licm.cpp
     pass/mem2reg.cpp
+    pass/optimize.cpp
     pass/reassociate.cpp
     pass/sccp.cpp
     pass/simplify_cfg.cpp

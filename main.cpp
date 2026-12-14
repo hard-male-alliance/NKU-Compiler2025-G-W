@@ -7,7 +7,7 @@
 #include <middleend/visitor/codegen/ast_codegen.h>
 #include <middleend/visitor/printer/module_printer.h>
 #include <middleend/module/ir_module.h>
-#include <middleend/pass/unify_return.h>
+#include <middleend/pass/optimize.h>
 
 #include <backend/mir/m_module.h>
 #include <backend/target/registry.h>
@@ -308,24 +308,8 @@ int main(int argc, char** argv)
 
         apply(codegen, *ast, &m);
 
-        if (optimizeLevel > 0)
-        {
-            /*
-             * Lab 4: 中间代码优化
-             *
-             * 选做此部分的同学需至少完成完整形式的 mem2reg 以及可消除不可达块/无用语句的死代码消除
-             * 完成必要优化后，可继续实现下面的优化：
-             * - 稀疏条件常量传播（需实现跨访存的传播）
-             * - 标量运算的循环不变量外提
-             * - 标量运算的公共子表达式消除
-             * - 函数内联
-             * - 激进死代码消除（基于控制依赖图，需删除死循环）
-             * - 难度不低于上述 pass 的其它优化
-             */
-            // 下面这个 pass 可以作为参考，主要是示范如何通过cache获取分析pass的结果
-            ME::UnifyReturnPass unifyReturnPass;
-            unifyReturnPass.runOnModule(m);
-        }
+        // Lab 4: both the LLVM printer and the native backends consume this IR.
+        ME::optimize(m, optimizeLevel);
 
         if (step == "-llvm")
         {

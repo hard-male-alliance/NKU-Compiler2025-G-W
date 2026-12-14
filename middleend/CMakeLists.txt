@@ -8,6 +8,7 @@ add_library(sysy_middleend OBJECT
     pass/analysis/analysis_manager.cpp
     pass/analysis/cfg.cpp
     pass/analysis/dominfo.cpp
+    pass/dce.cpp
     pass/ir_utils.cpp
     pass/mem2reg.cpp
     pass/sccp.cpp

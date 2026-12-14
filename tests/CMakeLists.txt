@@ -87,14 +87,43 @@ find_program(SYSY_TEST_CLANG NAMES clang)
 find_program(SYSY_TEST_LLVM_AS NAMES llvm-as)
 find_program(SYSY_TEST_QEMU_ARM NAMES qemu-aarch64)
 find_program(SYSY_TEST_QEMU_RISCV NAMES qemu-riscv64)
+if(SYSY_TEST_CLANG)
+    set(native_assembler --clang "${SYSY_TEST_CLANG}")
+endif()
+add_test(NAME lab5-assembly
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/backend_assembly_test.py"
+        --compiler "$<TARGET_FILE:compiler>" --work-dir "${CMAKE_CURRENT_BINARY_DIR}" ${native_assembler})
+set_tests_properties(lab5-assembly PROPERTIES TIMEOUT 30)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SYSY_TEST_CLANG AND SYSY_TEST_LLVM_AS
         AND SYSY_TEST_QEMU_ARM AND SYSY_TEST_QEMU_RISCV
         AND TARGET sysy_runtime_aarch64 AND TARGET sysy_runtime_riscv64)
     add_test(NAME toolchain-user-journey
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/toolchain_smoke.py"
             --build-dir "${PROJECT_BINARY_DIR}")
+    # Classroom helpers locate their tools by name. Honor the directories
+    # detected at configure time even if a different shell launches CTest.
     set_tests_properties(toolchain-user-journey PROPERTIES TIMEOUT 90)
+    foreach(tool IN ITEMS SYSY_AARCH64_CC SYSY_RISCV_CC SYSY_TEST_QEMU_ARM SYSY_TEST_QEMU_RISCV
+            SYSY_TEST_CLANG SYSY_TEST_LLVM_AS)
+        get_filename_component(tool_dir "${${tool}}" DIRECTORY)
+        set_property(TEST toolchain-user-journey APPEND PROPERTY ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:${tool_dir}")
+    endforeach()
 endif()
+
+function(add_native_journey arch cc runner archive)
+    if(TARGET sysy_runtime_${arch} AND cc AND runner)
+        add_test(NAME lab5-${arch}
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/lab5_test.py"
+                --compiler "$<TARGET_FILE:compiler>" --work-dir "${CMAKE_CURRENT_BINARY_DIR}/lab5-${arch}"
+                --target "${arch}" --cc "${cc}" --runner "${runner}"
+                --runtime "${PROJECT_BINARY_DIR}/lib/${archive}")
+        set_tests_properties(lab5-${arch} PROPERTIES TIMEOUT 90)
+    endif()
+endfunction()
+add_native_journey(aarch64 "${SYSY_AARCH64_CC}" "${SYSY_TEST_QEMU_ARM}" libsysy_aarch.a)
+add_native_journey(riscv64 "${SYSY_RISCV_CC}" "${SYSY_TEST_QEMU_RISCV}" libsysy_riscv.a)
 
 add_test(NAME lab3-semantics
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/lab3_test.py"

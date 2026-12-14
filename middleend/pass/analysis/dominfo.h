@@ -12,17 +12,18 @@ namespace ME::Analysis
       public:
         static inline const size_t TID = getTID<DomInfo>();
 
-        DomAnalyzer* domAnalyzer;
-
-      public:
-        DomInfo();
-        ~DomInfo();
+        std::unique_ptr<DomAnalyzer> domAnalyzer = std::make_unique<DomAnalyzer>();
 
         void build(CFG& cfg);
+        bool dominates(size_t a, size_t b) const;
 
         const std::vector<std::vector<int>>& getDomTree() const { return domAnalyzer->dom_tree; }
         const std::vector<std::set<int>>&    getDomFrontier() const { return domAnalyzer->dom_frontier; }
         const std::vector<int>&              getImmDom() const { return domAnalyzer->imm_dom; }
+
+      private:
+        // Reachable nodes own inclusive subtree intervals in dominator preorder.
+        std::vector<size_t> first, last;
     };
 
     template <>

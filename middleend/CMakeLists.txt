@@ -8,6 +8,7 @@ add_library(sysy_middleend OBJECT
     pass/analysis/analysis_manager.cpp
     pass/analysis/cfg.cpp
     pass/analysis/dominfo.cpp
+    pass/ir_utils.cpp
     pass/unify_return.cpp
     visitor/codegen/ast_codegen.cpp
     visitor/codegen/decl_codegen.cpp

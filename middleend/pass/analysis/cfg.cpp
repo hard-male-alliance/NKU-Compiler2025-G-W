@@ -1,151 +1,83 @@
 #include <middleend/pass/analysis/cfg.h>
-#include <middleend/pass/analysis/analysis_manager.h>
-#include <middleend/module/ir_function.h>
-#include <middleend/module/ir_block.h>
-#include <middleend/module/ir_instruction.h>
-#include <middleend/module/ir_operand.h>
+#include <middleend/pass/ir_utils.h>
 #include <algorithm>
 
 namespace ME::Analysis
 {
-    CFG::CFG() { id2block.clear(); }
-
-    void CFG::build(ME::Function& function)
+    template <class Marks, class Finish>
+    static void walk(const std::vector<std::vector<size_t>>& graph, size_t root, Marks& seen, Finish finish)
     {
-        func = &function;
-        id2block.clear();
-
-        for (auto& [blockId, block] : function.blocks) id2block[blockId] = block;
-
-        if (id2block.empty()) return;
-
-        size_t maxBlockId = 0;
-        for (auto& [blockId, block] : id2block) maxBlockId = std::max(maxBlockId, blockId);
-
-        G.clear();
-        invG.clear();
-        G_id.clear();
-        invG_id.clear();
-
-        G.resize(maxBlockId + 1);
-        invG.resize(maxBlockId + 1);
-        G_id.resize(maxBlockId + 1);
-        invG_id.resize(maxBlockId + 1);
-
-        std::map<size_t, bool> visited;
-        buildFromBlock(0, visited);
-
-        auto blocks_temp = func->blocks;
-        func->blocks.clear();
-
-        for (auto& [blockId, block] : blocks_temp)
-            if (visited[blockId]) func->blocks[blockId] = block;
-
-        id2block.clear();
-        for (auto& [blockId, block] : func->blocks) id2block[blockId] = block;
-
-        for (size_t i = 0; i <= maxBlockId; ++i)
+        if (seen[root]) return;
+        seen[root] = true;
+        std::vector<std::pair<size_t, size_t>> stack{{root, 0}};
+        while (!stack.empty())
         {
-            if (!visited[i]) continue;
+            auto& [id, next] = stack.back();
+            if (next == graph[id].size())
+            {
+                finish(id);
+                stack.pop_back();
+                continue;
+            }
+            auto child = graph[id][next++];
+            if (seen[child]) continue;
+            seen[child] = true;
+            stack.emplace_back(child, 0);
+        }
+    }
 
-            auto& edges = G_id[i];
-            edges.erase(
-                std::remove_if(edges.begin(), edges.end(), [&](size_t target_id) { return !visited[target_id]; }),
-                edges.end());
+    void CFG::build(Function& function)
+    {
+        func           = &function;
+        id2block       = function.blocks;
+        const size_t n = id2block.empty() ? 0 : id2block.rbegin()->first + 1;
+        G.assign(n, {});
+        invG.assign(n, {});
+        G_id.assign(n, {});
+        invG_id.assign(n, {});
+
+        for (auto& item : id2block)
+        {
+            auto  id    = item.first;
+            auto* block = item.second;
+            auto& insts = block->insts;
+            auto  term  = std::find_if(insts.begin(), insts.end(), [](auto* inst) { return inst->isTerminator(); });
+            if (term == insts.end()) continue;
+            forEachTarget(*term, [&](Operand* target) {
+                size_t next = labelId(target);
+                auto   it   = id2block.find(next);
+                if (it == id2block.end()) return;
+                // PHIs have one incoming slot per predecessor, even for coincident targets.
+                if (!G_id[id].empty() && G_id[id].back() == next) return;
+                G[id].push_back(it->second);
+                G_id[id].push_back(next);
+                invG[next].push_back(block);
+                invG_id[next].push_back(id);
+            });
         }
 
-        for (size_t i = 0; i <= maxBlockId; ++i)
-        {
-            if (!visited[i]) continue;
-
-            auto& edges = invG_id[i];
-            edges.erase(
-                std::remove_if(edges.begin(), edges.end(), [&](size_t source_id) { return !visited[source_id]; }),
-                edges.end());
-        }
+        postorder.clear();
+        if (!id2block.count(0)) return;
+        std::vector<bool> seen(n);
+        walk(G_id, 0, seen, [&](size_t id) { postorder.push_back(id); });
     }
 
     void CFG::buildFromBlock(size_t blockId, std::map<size_t, bool>& visited)
     {
-        if (visited[blockId] || id2block.find(blockId) == id2block.end()) return;
+        if (id2block.count(blockId)) walk(G_id, blockId, visited, [](size_t) {});
+    }
 
-        visited[blockId]        = true;
-        ME::Block* currentBlock = id2block[blockId];
-
-        Instruction* terminator = nullptr;
-        for (auto inst : currentBlock->insts)
-        {
-            if (!inst->isTerminator()) continue;
-
-            terminator = inst;
-            break;
-        }
-
-        if (!terminator) return;
-
-        if (terminator->opcode == Operator::BR_COND)
-        {
-            BrCondInst* brInst = static_cast<BrCondInst*>(terminator);
-
-            if (brInst->trueTar->getType() == OperandType::LABEL && brInst->falseTar->getType() == OperandType::LABEL)
-            {
-                LabelOperand* trueLabel  = static_cast<LabelOperand*>(brInst->trueTar);
-                LabelOperand* falseLabel = static_cast<LabelOperand*>(brInst->falseTar);
-
-                size_t trueLabelId  = trueLabel->lnum;
-                size_t falseLabelId = falseLabel->lnum;
-
-                if (id2block.find(trueLabelId) != id2block.end())
-                {
-                    G[blockId].push_back(id2block[trueLabelId]);
-                    G_id[blockId].push_back(trueLabelId);
-                    invG[trueLabelId].push_back(currentBlock);
-                    invG_id[trueLabelId].push_back(blockId);
-
-                    buildFromBlock(trueLabelId, visited);
-                }
-
-                if (id2block.find(falseLabelId) != id2block.end())
-                {
-                    G[blockId].push_back(id2block[falseLabelId]);
-                    G_id[blockId].push_back(falseLabelId);
-                    invG[falseLabelId].push_back(currentBlock);
-                    invG_id[falseLabelId].push_back(blockId);
-
-                    buildFromBlock(falseLabelId, visited);
-                }
-            }
-        }
-        else if (terminator->opcode == Operator::BR_UNCOND)
-        {
-            BrUncondInst* brInst = static_cast<BrUncondInst*>(terminator);
-
-            if (brInst->target->getType() == OperandType::LABEL)
-            {
-                LabelOperand* targetLabel   = static_cast<LabelOperand*>(brInst->target);
-                size_t        targetLabelId = targetLabel->lnum;
-
-                if (id2block.find(targetLabelId) != id2block.end())
-                {
-                    G[blockId].push_back(id2block[targetLabelId]);
-                    G_id[blockId].push_back(targetLabelId);
-                    invG[targetLabelId].push_back(currentBlock);
-                    invG_id[targetLabelId].push_back(blockId);
-
-                    buildFromBlock(targetLabelId, visited);
-                }
-            }
-        }
+    std::vector<std::vector<int>> CFG::graph() const
+    {
+        std::vector<std::vector<int>> result;
+        result.reserve(G_id.size());
+        for (const auto& edges : G_id) result.emplace_back(edges.begin(), edges.end());
+        return result;
     }
 
     template <>
     CFG* Manager::get<CFG>(Function& func)
     {
-        if (auto* cached = getCached<CFG>(func)) return cached;
-
-        auto* cfg = new CFG();
-        cfg->build(func);
-        cache<CFG>(func, cfg);
-        return cfg;
+        return getOrBuild<CFG>(func, func);
     }
 }  // namespace ME::Analysis

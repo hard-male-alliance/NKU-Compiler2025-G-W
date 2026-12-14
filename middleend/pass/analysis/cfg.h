@@ -26,7 +26,7 @@ namespace ME::Analysis
       public:
         static inline const size_t TID = getTID<CFG>();
 
-        ME::Function*                func;
+        ME::Function*                func = nullptr;
         std::map<size_t, ME::Block*> id2block;
 
         std::vector<std::vector<ME::Block*>> G{};
@@ -34,13 +34,13 @@ namespace ME::Analysis
 
         std::vector<std::vector<size_t>> G_id{};
         std::vector<std::vector<size_t>> invG_id{};
+        std::vector<size_t>              postorder;  // Exactly the blocks reachable from entry.
 
       public:
-        CFG();
-        ~CFG() = default;
-
-        void build(ME::Function& function);
-        void buildFromBlock(size_t blockId, std::map<size_t, bool>& visited);
+        // Analysis preserves the function, including unreachable components.
+        void                          build(ME::Function& function);
+        void                          buildFromBlock(size_t blockId, std::map<size_t, bool>& visited);
+        std::vector<std::vector<int>> graph() const;
     };
 
     template <>

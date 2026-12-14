@@ -1,11 +1,9 @@
 #ifndef __INTERFACES_MIDDLEEND_ANALYSIS_MANAGER_H__
 #define __INTERFACES_MIDDLEEND_ANALYSIS_MANAGER_H__
 
-#include <functional>
-#include <set>
+#include <memory>
 #include <type_utils.h>
 #include <unordered_map>
-#include <vector>
 
 /*
  * 中端分析管理器 (Analysis Manager)
@@ -32,14 +30,12 @@ namespace ME
           private:
             // 此处使用 utils/type_utils.h 的 getTID 来为每个分析类生成一个唯一的 ID
             // 类型为 uintptr_t(函数地址) -> size_t
-            using AnalysisMap = std::unordered_map<size_t, void*>;
+            using Entry       = std::unique_ptr<void, void (*)(void*)>;
+            using AnalysisMap = std::unordered_map<size_t, Entry>;
             std::unordered_map<Function*, AnalysisMap> analysisCache;
 
-            using Deleter = void (*)(void*);
-            std::unordered_map<size_t, Deleter> deleterMap;
-
-            Manager() = default;
-            ~Manager();
+            Manager()  = default;
+            ~Manager() = default;
 
           public:
             static Manager& getInstance();
@@ -50,31 +46,18 @@ namespace ME
             void invalidate(Function& func);
 
           private:
-            template <typename Target>
-            void registerDeleter()
+            template <typename Target, typename Input>
+            Target* getOrBuild(Function& func, Input& input)
             {
-                size_t tid = Target::TID;
-                if (deleterMap.find(tid) == deleterMap.end())
-                {
-                    deleterMap[tid] = [](void* p) { delete static_cast<Target*>(p); };
-                }
-            }
+                auto& results = analysisCache[&func];
+                auto  it      = results.find(Target::TID);
+                if (it != results.end()) return static_cast<Target*>(it->second.get());
 
-            template <typename Target>
-            void cache(Function& func, Target* analysis)
-            {
-                analysisCache[&func][Target::TID] = analysis;
-            }
-
-            template <typename Target>
-            Target* getCached(Function& func)
-            {
-                if (analysisCache.count(&func))
-                {
-                    auto& funcCache = analysisCache.at(&func);
-                    if (funcCache.count(Target::TID)) return static_cast<Target*>(funcCache.at(Target::TID));
-                }
-                return nullptr;
+                auto analysis = std::make_unique<Target>();
+                analysis->build(input);
+                Entry entry(analysis.release(), [](void* p) { delete static_cast<Target*>(p); });
+                auto  added = results.emplace(Target::TID, std::move(entry));
+                return static_cast<Target*>(added.first->second.get());
             }
         };
 

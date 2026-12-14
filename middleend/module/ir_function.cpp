@@ -1,4 +1,5 @@
 #include <middleend/module/ir_function.h>
+#include <middleend/pass/analysis/analysis_manager.h>
 
 namespace ME
 {
@@ -7,6 +8,7 @@ namespace ME
     {}
     Function::~Function()
     {
+        Analysis::AM.invalidate(*this);
         if (funcDef)
         {
             delete funcDef;

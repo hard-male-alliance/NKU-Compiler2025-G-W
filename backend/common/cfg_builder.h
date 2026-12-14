@@ -16,8 +16,7 @@ namespace BE::MIR
 
       private:
         const BE::Targeting::TargetInstrAdapter* adapter_;
-        std::vector<uint32_t>                    getBlockTargets(BE::Block* block);
-        void                                     addFallthroughEdges(BE::Function* func, CFG* cfg);
+        bool                                     fallsThrough(CFG& cfg, Block& block) const;
     };
 }  // namespace BE::MIR
 

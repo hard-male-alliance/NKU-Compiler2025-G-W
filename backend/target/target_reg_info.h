@@ -4,7 +4,6 @@
 #include <debug.h>
 
 #include <vector>
-#include <set>
 
 // 目标寄存器信息（TargetRegInfo）
 // 提供目标机物理寄存器的集合与调用约定信息，供寄存器分配、栈帧布局等流程查询。
@@ -57,15 +56,29 @@ namespace BE::Targeting
             ERROR("Using base target register info reservedRegs method is not allowed");
         }
 
-        // 该目标“全部”的 GPR 列表（包含参数/保存/临时等）
+        // Allocatable pools, in preference order. Register numbers may
+        // overlap between banks, so reserved registers are filtered here,
+        // by the target, rather than via an untyped union in the allocator.
         virtual const std::vector<int>& intRegs() const
         {
             ERROR("Using base target register info intRegs method is not allowed");
         }
-        // 该目标“全部”的 FPR 列表（包含参数/保存/临时等）
         virtual const std::vector<int>& floatRegs() const
         {
             ERROR("Using base target register info floatRegs method is not allowed");
+        }
+
+        // Caller-saved temporaries dedicated to spill code; these must
+        // remain available while late frame-address sequences are expanded.
+        virtual const std::vector<int>& intScratchRegs() const
+        {
+            static const std::vector<int> empty;
+            return empty;
+        }
+        virtual const std::vector<int>& floatScratchRegs() const
+        {
+            static const std::vector<int> empty;
+            return empty;
         }
     };
 }  // namespace BE::Targeting

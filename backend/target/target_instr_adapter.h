@@ -22,6 +22,9 @@ namespace BE::Targeting
       public:
         virtual ~TargetInstrAdapter() = default;
 
+        // A pure single-register copy is a coalescing hint, never a constraint.
+        virtual bool isCopy(BE::MInstruction* inst) const { return inst->kind == InstKind::MOVE; }
+
         // 是否为“调用”指令（会触发调用约定：参数、返回值、被调用者保存寄存器等）
         virtual bool isCall(BE::MInstruction* inst) const
         {
@@ -93,8 +96,9 @@ namespace BE::Targeting
         }
     };
 
-    inline const TargetInstrAdapter* g_adapter = nullptr;
-    inline void                      setTargetInstrAdapter(const TargetInstrAdapter* adapter) { g_adapter = adapter; }
+    // Compatibility for callers using the original default-constructed allocator.
+    inline thread_local const TargetInstrAdapter* g_adapter = nullptr;
+    inline void setTargetInstrAdapter(const TargetInstrAdapter* adapter) { g_adapter = adapter; }
 }  // namespace BE::Targeting
 
 #endif  // __BACKEND_TARGET_TARGET_INSTR_ADAPTER_H__

@@ -6,6 +6,6 @@ namespace ME
 {
     void FunctionPass::runOnModule(Module& module)
     {
-        for (auto* function : module.functions) runOnFunction(*function);
+        for (Function* function : module.functions) runOnFunction(*function);
     }
 }  // namespace ME

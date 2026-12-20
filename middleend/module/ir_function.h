@@ -16,12 +16,14 @@ namespace ME
         size_t maxLabel;
         size_t maxReg;
 
-      public: /*以下2个变量与循环优化相关，如果你正在做Lab3，可以暂时忽略它们 */
+      public:
+        // 框架保留的语法标签。一个函数可以有多个嵌套循环，优化器按真实跳转边和
+        // 支配关系分别找出它们，见 middleend/pass/analysis/natural_loop.cpp。
         size_t loopStartLabel;
         size_t loopEndLabel;
 
       public:
-        Function(FuncDefInst* fd);
+        Function(FuncDefInst* definition);
         ~Function();
 
       public:
@@ -29,7 +31,7 @@ namespace ME
 
         Block* createBlock();
         Block* getBlock(size_t label);
-        void   setMaxReg(size_t reg);
+        void   setMaxReg(size_t registerNumber);
         size_t getMaxReg();
         void   setMaxLabel(size_t label);
         size_t getMaxLabel();

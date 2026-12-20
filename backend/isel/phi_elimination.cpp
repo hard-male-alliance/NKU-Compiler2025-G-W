@@ -1,5 +1,5 @@
 #include <backend/isel/direct_isel.h>
-#include <middleend/pass/ir_utils.h>
+#include <middleend/pass/instruction_operands.h>
 
 namespace BE
 {
@@ -11,7 +11,7 @@ namespace BE
         for (auto [label, src] : inst.incomingVals)
         {
             if (src == inst.res) continue;
-            edges[edgeId(ME::labelId(label), to)].push_back({dest, src});
+            edges[edgeId(ME::labelNumber(label), to)].push_back({dest, src});
         }
     }
 
@@ -106,8 +106,8 @@ namespace BE
 
     void DirectISel::visit(ME::BrCondInst& inst)
     {
-        const auto yes = ME::labelId(inst.trueTar);
-        const auto no  = ME::labelId(inst.falseTar);
+        const size_t yes = ME::labelNumber(inst.trueTar);
+        const size_t no  = ME::labelNumber(inst.falseTar);
         if (yes == no) return jump(edge(yes, false));
         if (inst.cond->getType() == ME::OperandType::IMMEI32)
             return jump(edge(static_cast<ME::ImmeI32Operand*>(inst.cond)->value ? yes : no, false));
@@ -116,5 +116,5 @@ namespace BE
         branch(inst.cond, fused, trueEdge, falseEdge);
     }
 
-    void DirectISel::visit(ME::BrUncondInst& inst) { jump(edge(ME::labelId(inst.target), false)); }
+    void DirectISel::visit(ME::BrUncondInst& inst) { jump(edge(ME::labelNumber(inst.target), false)); }
 }  // namespace BE

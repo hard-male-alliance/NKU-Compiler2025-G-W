@@ -1,68 +1,49 @@
-#ifndef __INTERFACES_MIDDLEEND_ANALYSIS_MANAGER_H__
-#define __INTERFACES_MIDDLEEND_ANALYSIS_MANAGER_H__
+#ifndef SYSY_ANALYSIS_MANAGER_H
+#define SYSY_ANALYSIS_MANAGER_H
 
 #include <memory>
-#include <type_utils.h>
 #include <unordered_map>
-
-/*
- * 中端分析管理器 (Analysis Manager)
- *
- * 用法速览:
- * - 注册/获取分析: 通过 AM.get<YourAnalysis>(function) 获得并缓存某函数上的分析结果。
- * - 缓存失效: 当函数 IR 发生改变后，调用 AM.invalidate(function) 使相关分析失效。
- * - 分析类需定义静态常量 TID = getTID<AP>()，用于唯一标识。
- *   该标识实际上是 getTID<AP>() 实例化后的函数地址。不同实例的 getTID<AP>()
- *   所在地址不同，因此我们可以将它用作每个类的唯一 ID
- * - 参考已有示例: CFG、DomInfo 的 get<> 特化与调用方式。
- */
 
 namespace ME
 {
-    class Module;
     class Function;
-    class Block;
+}
 
-    namespace Analysis
+namespace ME::Analysis
+{
+    class ControlFlowGraph;
+    class DominanceInformation;
+
+    // 分析（analysis）回答关于函数的问题，优化才去修改函数。
+    // 例如，变量重命名和公共子表达式删除都要问“到这里一定会经过哪几个块？”
+    // 两者之间只要跳转关系没变，就能共用同一棵支配树。
+    class AnalysisManager
     {
-        class Manager
+        // 每个函数一行、每种分析一列。空指针表示这一列尚未计算。
+        // 两种结果都有确定的类型，销毁一行时 unique_ptr 会分别调用正确的析构函数。
+        struct FunctionAnalyses
         {
-          private:
-            // 此处使用 utils/type_utils.h 的 getTID 来为每个分析类生成一个唯一的 ID
-            // 类型为 uintptr_t(函数地址) -> size_t
-            using Entry       = std::unique_ptr<void, void (*)(void*)>;
-            using AnalysisMap = std::unordered_map<size_t, Entry>;
-            std::unordered_map<Function*, AnalysisMap> analysisCache;
-
-            Manager()  = default;
-            ~Manager() = default;
-
-          public:
-            static Manager& getInstance();
-
-            template <typename Target>
-            Target* get(Function& func);
-
-            void invalidate(Function& func);
-
-          private:
-            template <typename Target, typename Input>
-            Target* getOrBuild(Function& func, Input& input)
-            {
-                auto& results = analysisCache[&func];
-                auto  it      = results.find(Target::TID);
-                if (it != results.end()) return static_cast<Target*>(it->second.get());
-
-                auto analysis = std::make_unique<Target>();
-                analysis->build(input);
-                Entry entry(analysis.release(), [](void* p) { delete static_cast<Target*>(p); });
-                auto  added = results.emplace(Target::TID, std::move(entry));
-                return static_cast<Target*>(added.first->second.get());
-            }
+            std::unique_ptr<ControlFlowGraph>     controlFlowGraph;
+            std::unique_ptr<DominanceInformation> dominanceInformation;
         };
+        std::unordered_map<Function*, FunctionAnalyses> cache;
 
-        extern Manager& AM;
-    }  // namespace Analysis
-}  // namespace ME
+      public:
+        template <typename Result>
+        Result* get(Function& function);
 
-#endif  // __INTERFACES_MIDDLEEND_ANALYSIS_MANAGER_H__
+        // 删除基本块或改写跳转后，旧图和由它算出的支配树一起失效。
+        // get 返回的指针借自缓存，只能用到下一次 invalidate 为止。
+        void invalidate(Function& function);
+    };
+
+    template <>
+    ControlFlowGraph* AnalysisManager::get<ControlFlowGraph>(Function& function);
+
+    template <>
+    DominanceInformation* AnalysisManager::get<DominanceInformation>(Function& function);
+
+    extern AnalysisManager analysisManager;
+}  // namespace ME::Analysis
+
+#endif

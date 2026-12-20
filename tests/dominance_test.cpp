@@ -1,4 +1,4 @@
-#include <dom_analyzer.h>
+#include <dominance_analyzer.h>
 #include <cstdlib>
 #include <iostream>
 #include <random>
@@ -7,73 +7,77 @@ namespace
 {
     using Graph = std::vector<std::vector<int>>;
 
-    std::vector<bool> reachable(const Graph& graph, std::vector<int> work, int removed)
+    std::vector<bool> reachable(const Graph& graph, std::vector<int> pending, int removed)
     {
-        std::vector<bool> seen(graph.size());
-        while (!work.empty())
+        std::vector<bool> visited(graph.size());
+        while (!pending.empty())
         {
-            int v = work.back();
-            work.pop_back();
-            if (v == removed || seen[v]) continue;
-            seen[v] = true;
-            work.insert(work.end(), graph[v].begin(), graph[v].end());
+            int target = pending.back();
+            pending.pop_back();
+            if (target == removed || visited[target]) continue;
+            visited[target] = true;
+            pending.insert(pending.end(), graph[target].begin(), graph[target].end());
         }
-        return seen;
+        return visited;
     }
 
     // Independent oracle: removing a dominator makes its entire subtree unreachable.
-    void check(DomAnalyzer& result, const Graph& input, const std::vector<int>& roots, bool reverse)
+    void check(DominanceAnalyzer& result, const Graph& input, const std::vector<int>& roots, bool reverse)
     {
         result.solve(input, roots, reverse);
-        const int n = static_cast<int>(input.size());
-        Graph     graph(n);
-        for (int u = 0; u < n; ++u)
-            for (int v : input[u]) graph[reverse ? v : u].push_back(reverse ? u : v);
+        const int vertexCount = static_cast<int>(input.size());
+        Graph     graph(vertexCount);
+        for (int source = 0; source < vertexCount; ++source)
+            for (int target : input[source]) graph[reverse ? target : source].push_back(reverse ? source : target);
 
-        auto                           live = reachable(graph, roots, -1);
-        std::vector<std::vector<bool>> dominates(n, std::vector<bool>(n));
-        for (int d = 0; d < n; ++d)
+        const std::vector<bool>        originallyReachable = reachable(graph, roots, -1);
+        std::vector<std::vector<bool>> dominates(vertexCount, std::vector<bool>(vertexCount));
+        for (int dominator = 0; dominator < vertexCount; ++dominator)
         {
-            auto without = reachable(graph, roots, d);
-            for (int v = 0; v < n; ++v) dominates[d][v] = live[v] && !without[v];
+            const std::vector<bool> remaining = reachable(graph, roots, dominator);
+            for (int target = 0; target < vertexCount; ++target)
+                dominates[dominator][target] = originallyReachable[target] && !remaining[target];
         }
 
-        Graph                      tree(n);
-        std::vector<int>           parent(n, -1);
-        std::vector<std::set<int>> frontier(n);
-        for (int u = 0; u < n; ++u)
+        Graph                      tree(vertexCount);
+        std::vector<int>           parent(vertexCount, -1);
+        std::vector<std::set<int>> frontier(vertexCount);
+        for (int source = 0; source < vertexCount; ++source)
         {
-            for (int d = 0; d < n; ++d)
+            for (int dominator = 0; dominator < vertexCount; ++dominator)
             {
-                if (!dominates[d][u]) continue;
-                if (d != u && (parent[u] == -1 || dominates[parent[u]][d])) parent[u] = d;
-                for (int v : graph[u])
-                    if (d == v || !dominates[d][v]) frontier[d].insert(v);
+                if (!dominates[dominator][source]) continue;
+                if (dominator != source && (parent[source] == -1 || dominates[parent[source]][dominator]))
+                    parent[source] = dominator;
+                for (int target : graph[source])
+                    if (dominator == target || !dominates[dominator][target]) frontier[dominator].insert(target);
             }
-            if (parent[u] != -1) tree[parent[u]].push_back(u);
+            if (parent[source] != -1) tree[parent[source]].push_back(source);
         }
-        if (result.imm_dom == parent && result.dom_tree == tree && result.dom_frontier == frontier) return;
+        if (result.immediateDominators == parent && result.dominatorTree == tree &&
+            result.dominanceFrontier == frontier)
+            return;
 
-        std::cerr << "Dominance mismatch: vertices=" << n << " reverse=" << reverse << " roots:";
-        for (int r : roots) std::cerr << ' ' << r;
+        std::cerr << "Dominance mismatch: vertices=" << vertexCount << " reverse=" << reverse << " roots:";
+        for (int root : roots) std::cerr << ' ' << root;
         std::cerr << "\nedges:";
-        for (int u = 0; u < n; ++u)
-            for (int v : input[u]) std::cerr << ' ' << u << "->" << v;
+        for (int source = 0; source < vertexCount; ++source)
+            for (int target : input[source]) std::cerr << ' ' << source << "->" << target;
         std::cerr << '\n';
         std::exit(EXIT_FAILURE);
     }
 
-    void checkDeepCycle(DomAnalyzer& result)
+    void checkDeepCycle(DominanceAnalyzer& result)
     {
-        constexpr int n = 100000;
-        Graph         graph(n);
-        for (int i = 0; i < n; ++i) graph[i].push_back((i + 1) % n);
+        constexpr int vertexCount = 100000;
+        Graph         graph(vertexCount);
+        for (int index = 0; index < vertexCount; ++index) graph[index].push_back((index + 1) % vertexCount);
         result.solve(graph, {0});
-        for (int v = 0; v < n; ++v)
+        for (int target = 0; target < vertexCount; ++target)
         {
-            const auto& df = result.dom_frontier[v];
-            if (result.imm_dom[v] == v - 1 && df.size() == 1 && df.count(0)) continue;
-            std::cerr << "Deep cycle mismatch at vertex " << v << '\n';
+            const std::set<int>& frontier = result.dominanceFrontier[target];
+            if (result.immediateDominators[target] == target - 1 && frontier.size() == 1 && frontier.count(0)) continue;
+            std::cerr << "Deep cycle mismatch at vertex " << target << '\n';
             std::exit(EXIT_FAILURE);
         }
     }
@@ -81,31 +85,32 @@ namespace
 
 int main()
 {
-    DomAnalyzer result;
+    DominanceAnalyzer result;
     // All directed graphs on three vertices, including self-loops and every root set.
     for (int mask = 0; mask < 512; ++mask)
     {
         Graph graph(3);
-        for (int i = 0; i < 9; ++i)
-            if ((mask >> i) & 1) graph[i / 3].push_back(i % 3);
+        for (int index = 0; index < 9; ++index)
+            if ((mask >> index) & 1) graph[index / 3].push_back(index % 3);
         for (int bits = 0; bits < 8; ++bits)
         {
             std::vector<int> roots;
-            for (int i = 0; i < 3; ++i)
-                if ((bits >> i) & 1) roots.push_back(i);
+            for (int index = 0; index < 3; ++index)
+                if ((bits >> index) & 1) roots.push_back(index);
             check(result, graph, roots, false);
             check(result, graph, roots, true);
         }
     }
-    std::mt19937 rng(1979);
-    for (int i = 0; i < 500; ++i)
+    std::mt19937 randomGenerator(1979);
+    for (int index = 0; index < 500; ++index)
     {
-        int              n = 1 + rng() % 30;
-        Graph            graph(n);
-        std::vector<int> roots{static_cast<int>(rng() % n)};
-        for (int edge = 0; edge < n * (i % 7); ++edge) graph[rng() % n].push_back(rng() % n);
-        for (int v = 0; v < n; ++v)
-            if (rng() % 12 == 0) roots.push_back(v);
+        int              vertexCount = 1 + randomGenerator() % 30;
+        Graph            graph(vertexCount);
+        std::vector<int> roots{static_cast<int>(randomGenerator() % vertexCount)};
+        for (int edge = 0; edge < vertexCount * (index % 7); ++edge)
+            graph[randomGenerator() % vertexCount].push_back(randomGenerator() % vertexCount);
+        for (int target = 0; target < vertexCount; ++target)
+            if (randomGenerator() % 12 == 0) roots.push_back(target);
         check(result, graph, roots, false);
         check(result, graph, roots, true);
     }

@@ -1,6 +1,6 @@
 #include <backend/isel/direct_isel.h>
-#include <middleend/pass/analysis/cfg.h>
-#include <middleend/pass/ir_utils.h>
+#include <middleend/pass/analysis/control_flow_graph.h>
+#include <middleend/pass/instruction_operands.h>
 #include <transfer.h>
 #include <cmath>
 
@@ -138,16 +138,18 @@ namespace BE
 
         // Know all outgoing stack requirements before selecting any dynamic
         // allocation. A call in a later block can require a larger argument area.
-        ME::Analysis::CFG cfg;
-        cfg.build(function);
-        for (auto id : cfg.postorder) prepare(*function.blocks.at(id));
+        ME::Analysis::ControlFlowGraph controlFlowGraph;
+        controlFlowGraph.build(function);
+        for (size_t blockNumber : controlFlowGraph.postorder) prepare(*function.blocks.at(blockNumber));
 
         for (auto [dt, op] : function.funcDef->argRegs)
         {
             func->params.push_back(reg(op, dt));
             func->usedParams.push_back(binding(op).uses != 0);
         }
-        for (auto it = cfg.postorder.rbegin(); it != cfg.postorder.rend(); ++it) visit(*function.blocks.at(*it));
+        const std::vector<size_t>& postorder = controlFlowGraph.postorder;
+        for (std::vector<size_t>::const_reverse_iterator block = postorder.rbegin(); block != postorder.rend(); ++block)
+            visit(*function.blocks.at(*block));
     }
 
     void DirectISel::prepare(ME::Block& source)

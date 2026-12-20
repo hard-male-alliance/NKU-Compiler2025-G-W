@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iostream>
 #include <iomanip>
+#include <vector>
 
 /* 如果你简化了框架的实现, 或者解决了框架现存的问题
    或者是用现代C++特性对框架进行了重构, 并且有效地简化了代码或者提高了代码的复用性
@@ -113,7 +114,7 @@ int main(int argc, char** argv)
     }
 
     // Keep assembly piped directly to a cross assembler free of CLI banners.
-    auto& status = step == "-S" && outputFile.empty() ? cerr : cout;
+    ostream& status = step == "-S" && outputFile.empty() ? cerr : cout;
     status << "Input file: " << inputFile << endl;
     status << "Step: " << step << endl;
     status << "Output: " << (outputFile.empty() ? "standard output" : outputFile) << endl;
@@ -160,13 +161,13 @@ int main(int argc, char** argv)
 
         if (step == "-lexer")
         {
-            auto tokens = parser.parseTokens();
+            const vector<FE::Token> tokens = parser.parseTokens();
 
             *outStream << left;
             *outStream << setw(STR_PW) << "Token" << setw(STR_PW) << "Lexeme" << setw(STR_PW) << "Property"
                        << setw(INT_PW) << "Line" << setw(INT_PW) << "Column" << endl;
 
-            for (auto& token : tokens)
+            for (const FE::Token& token : tokens)
             {
                 *outStream << setw(STR_PW) << truncateString(token.token_name, STR_REAL_WIDTH) << setw(STR_PW)
                            << truncateString(token.lexeme, STR_REAL_WIDTH);
@@ -274,7 +275,7 @@ int main(int argc, char** argv)
         if (!accept)
         {
             cerr << "Semantic check failed with " << checker.errors.size() << " errors." << endl;
-            for (const auto& err : checker.errors) cerr << "Error: " << err << endl;
+            for (const string& error : checker.errors) cerr << "Error: " << error << endl;
             ret = 1;
             goto cleanup_ast;
         }
@@ -307,19 +308,20 @@ int main(int argc, char** argv)
          * - 可先实现字面量、简单算术与顺序语句, 再逐步支持数组与控制流
          * - 通过 -llvm 输出验证 IR 是否符合预期
          */
-        ME::ASTCodeGen codegen(checker.getGlbSymbols(), checker.getFuncDecls());
-        ME::Module     m;
+        ME::ASTCodeGen codeGenerator(checker.getGlbSymbols(), checker.getFuncDecls());
+        ME::Module     middleEndModule;
 
-        apply(codegen, *ast, &m);
+        apply(codeGenerator, *ast, &middleEndModule);
 
-        // Lab 4: both the LLVM printer and the native backends consume this IR.
-        ME::optimize(m, optimizeLevel);
+        // Lab 4：先在内存中改写这一个模块，再选择打印 LLVM 中间代码或生成目标汇编。
+        // 查看 middleend/pass/optimize.cpp，可以按实际执行顺序找到每一种优化。
+        ME::optimize(middleEndModule, optimizeLevel);
 
         if (step == "-llvm")
         {
             // 这一部分的打印有完整实现提供，如果你未对 IR 结构有改动，可以直接使用
             ME::IRPrinter printer;
-            printer.visit(m, *outStream);
+            printer.visit(middleEndModule, *outStream);
             ret = 0;
             goto cleanup_ast;
         }
@@ -333,16 +335,16 @@ int main(int argc, char** argv)
 
         // Lab 5: both targets select MIR directly from the same optimized module.
         // Target registration, lowering and the ELF emitter are described in backend/README.md.
-        BE::Module backendModule;
-        auto*      tgt = BE::Targeting::TargetRegistry::getTarget(march);
-        if (!tgt)
+        BE::Module                    backendModule;
+        BE::Targeting::BackendTarget* target = BE::Targeting::TargetRegistry::getTarget(march);
+        if (!target)
         {
             cerr << "Unknown target: " << march << endl;
             ret = 1;
             goto cleanup_ast;
         }
 
-        tgt->runPipeline(&m, &backendModule, outStream);
+        target->runPipeline(&middleEndModule, &backendModule, outStream);
 
         ret = 0;
     }

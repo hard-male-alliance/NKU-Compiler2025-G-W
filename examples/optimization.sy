@@ -1,0 +1,65 @@
+// 输入两个整数：上界和数组下标。试试 9 1，再试试 0 100000000。
+// 观察 -O0 与 -O1 的中间代码时，以函数名找位置，寄存器编号会随优化改变。
+
+// ① 公共子表达式：第一次的乘积在两个分支中都可用。
+// 取 left = 3、right = 5，第一行应为 15 + 15 = 30。
+int sharedProduct(int left, int right) {
+    int product = left * right;
+    if (left < right) return product + right * left;
+    return product - left * right;
+}
+
+// ② 归纳变量强度削弱：下标每次增加 2，算式的值每次增加 7 * 2 = 14。
+// 上界为 9 时，依次累加 22、36、50，第二行应为 108。
+int progression(int limit) {
+    int sum = 0;
+    for (int index = 3; index < limit; index = index + 2) {
+        int position = 7 * index + 1;
+        sum = sum + position;
+    }
+    return sum;
+}
+
+int twiceAt(int values[], int position) {
+    return 2 * values[position];
+}
+
+// ③ 循环不变量外提：values 只读，saved 是独立数组，循环中只有一处写它。
+// 当输入为 9 1 时，每轮加 5 + 10，最后还要加上 saved[0] 的 10。
+// 当 limit 为零时，初值 0 应当保留；position 虽然很大，也用不到那个元素。
+int stableMemory(int values[], int position, int limit) {
+    int saved[1] = {0};
+    int sum = 0;
+    for (int round = 0; round < limit; round = round + 1) {
+        int weight = twiceAt(values, position);
+        saved[0] = weight;
+        sum = sum + values[position] + weight;
+    }
+    return sum + saved[0];
+}
+
+// ④ 对照：两个形参可以指向同一数组，这时本轮写入就是下一轮读取的内容。
+// main 传入同一个数组两次。limit 为 9 时读到 3、0、1、…、7，总和再乘 3 得 93。
+int changingMemory(int source[], int target[], int limit) {
+    int sum = 0;
+    for (int round = 0; round < limit; round = round + 1) {
+        sum = sum + source[0] + twiceAt(source, 0);
+        target[0] = round;
+    }
+    return sum;
+}
+
+int main() {
+    int limit = getint();
+    int position = getint();
+    int values[3] = {3, 5, 7};
+    putint(sharedProduct(3, 5));
+    putch(10);
+    putint(progression(limit));
+    putch(10);
+    putint(stableMemory(values, position, limit));
+    putch(10);
+    putint(changingMemory(values, values, limit));
+    putch(10);
+    return 0;
+}

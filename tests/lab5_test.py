@@ -19,6 +19,8 @@ from functools import lru_cache
 from itertools import zip_longest
 from pathlib import Path
 
+from lab4_test import EXAMPLE_RUNS, OPTIMIZATION_EXAMPLE
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -269,6 +271,7 @@ def smoke(target: str) -> list[Case]:
     )
     return [
         abi_case(target),
+        Case("optimization-walkthrough", OPTIMIZATION_EXAMPLE, EXAMPLE_RUNS),
         arithmetic_case(),
         Case(
             "rotation",

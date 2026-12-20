@@ -17,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "testcase" / "optimize"
 RUNTIME_DIR = ROOT / ".cache/build/default/lib"
+OPTIMIZATION_EXAMPLE: Path = ROOT / "examples/optimization.sy"
+EXAMPLE_RUNS: tuple[tuple[str, str], ...] = (("9 1", "30\n108\n145\n93\n0"), ("0 100000000", "30\n0\n0\n0\n0"))
 
 
 def tool_options(parser: argparse.ArgumentParser, runtime_dir: Path = RUNTIME_DIR) -> None:
@@ -144,6 +146,24 @@ def loop_code(body: str) -> str:
                 break
             work.extend(edges[node])
     return "".join(cyclic)
+
+
+def walkthrough(runner: Runner) -> None:
+    """Keep the live defense example in sync with the transformations it explains."""
+    original: str = runner.run(OPTIMIZATION_EXAMPLE, *EXAMPLE_RUNS, opt="-O0")
+    optimized: str = runner.run(OPTIMIZATION_EXAMPLE, *EXAMPLE_RUNS, opt="-O1")
+    require(function_body(original, "sharedProduct").count("mul i32") == 3, "expected three source products")
+    require(function_body(optimized, "sharedProduct").count("mul i32") == 1, "one product should feed both arms")
+    progression: str = loop_code(function_body(optimized, "progression"))
+    require(
+        "mul i32" not in progression and "[ 22," in progression and ", 14\n" in progression,
+        "expected seed 22 and difference 14 in the recurrence",
+    )
+    stable: str = function_body(optimized, "stableMemory")
+    changing: str = function_body(optimized, "changingMemory")
+    for operation in ("@twiceAt(", "load i32", "store i32"):
+        require(operation in stable and operation not in loop_code(stable), f"stableMemory: move {operation}")
+        require(operation in loop_code(changing), f"changingMemory: each iteration needs {operation}")
 
 
 def promotion(runner: Runner) -> None:
@@ -964,6 +984,7 @@ def main() -> None:
             fixtures(runner)
         else:
             for check in (
+                walkthrough,
                 promotion,
                 elimination,
                 scalar,

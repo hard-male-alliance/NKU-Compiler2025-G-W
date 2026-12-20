@@ -8,10 +8,12 @@ add_library(sysy_middleend OBJECT
     pass/analysis/analysis_manager.cpp
     pass/analysis/control_flow_graph.cpp
     pass/analysis/dominance_information.cpp
+    pass/analysis/memory_effects.cpp
     pass/analysis/natural_loop.cpp
     pass/common_subexpression_elimination.cpp
     pass/induction_variable_strength_reduction.cpp
     pass/instruction_operands.cpp
+    pass/loop_invariant_code_motion.cpp
     pass/memory_to_register.cpp
     pass/optimize.cpp
     pass/remove_unreachable_code.cpp

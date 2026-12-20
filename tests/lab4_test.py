@@ -526,6 +526,297 @@ def strength_reduction(runner: Runner) -> None:
     )
 
 
+def invariant_motion(runner: Runner) -> None:
+    reads: str = runner.program(
+        "stable reads and calls",
+        """
+        int bonus=2;
+        int first(int values[]) { return values[0]; }
+        int square(int value) { return value*value; }
+        int compute(int source[], int count, int seed) {
+            int output[4]={}, sum=0;
+            for (int index=0; index<count; index=index+1) {
+                sum=sum+source[1]+first(source)+square(seed)+bonus;
+                output[index]=sum;
+            }
+            return output[0]+sum;
+        }
+        int main() {
+            int data[2]={4,7};
+            return compute(data,getint(),3);
+        }
+        """,
+        ("0", "0"),
+        ("3", "88"),
+        inspect="compute",
+    )
+    cycle: str = loop_code(reads)
+    require("store i32" in cycle, "the loop must still write the variable subscript")
+    for operation in ("load i32", "@first(", "@square(", "@bonus"):
+        require(operation in reads and operation not in cycle, f"expected {operation} outside the cycle")
+
+    write: str = runner.program(
+        "guarded store",
+        """
+        int message=12;
+        int main() {
+            int limit=getint(), value=getint();
+            for (int index=0; index<limit; index=index+1) message=value;
+            return message;
+        }
+        """,
+        ("0 37", "12"),
+        ("4 37", "37"),
+    )
+    require("store i32" in write and "store i32" not in loop_code(write), "expected a guarded invariant store")
+
+    join: str = runner.program(
+        "mandatory join",
+        """
+        int at(int values[], int position) { return values[position]; }
+        int compute(int source[], int count, int position) {
+            int saved[5]={}, sum=0;
+            for (int index=0; index<count; index=index+1) {
+                if (index<3) sum=sum+2; else sum=sum+1;
+                saved[index]=sum;
+                sum=sum+source[position]+at(source,position);
+            }
+            return sum+saved[0];
+        }
+        int main() {
+            int source[2]={11,7};
+            return compute(source,getint(),getint());
+        }
+        """,
+        ("0 100000000", "0"),
+        ("5 1", "80"),
+        inspect="compute",
+    )
+    require("load i32" not in loop_code(join) and "@at(" not in loop_code(join), "mandatory join after disjoint store")
+
+    skipped: str = runner.program(
+        "early exit before access",
+        """
+        int quotient(int divisor) { return 36/divisor; }
+        int main() {
+            int count=getint(), divisor=getint(), sum=0;
+            for (int index=0; index<count; index=index+1) {
+                if (divisor==0) break;
+                sum=sum+quotient(divisor);
+            }
+            return sum;
+        }
+        """,
+        ("3 0", "0"),
+        ("2 3", "24"),
+    )
+    require("@quotient(" in loop_code(skipped), "a break may bypass the call entirely")
+
+    # Distinct formal names may denote the same address. A call through a
+    # second function can write a global that looks constant inside the loop.
+    changing: str = runner.program(
+        "aliased reads and transitive effects",
+        """
+        int counter=1;
+        int update() { counter=counter+1; return counter; }
+        int forward() { return update(); }
+        int read(int values[]) { return values[0]; }
+        int compute(int source[], int target[], int count) {
+            int sum=0;
+            for (int index=0; index<count; index=index+1) {
+                sum=sum+source[0]+read(source)+counter;
+                sum=sum+forward();
+                target[0]=index;
+            }
+            return sum;
+        }
+        int main() {
+            int data[1]={5}, other[1]={0}, alias=getint();
+            if (alias) return compute(data,data,3);
+            return compute(data,other,3);
+        }
+        """,
+        ("0", "45"),
+        ("1", "27"),
+        inspect="compute",
+    )
+    changing_cycle: str = loop_code(changing)
+    require(changing_cycle.count("load i32") >= 2, "a store and indirect write can change both reads")
+    require("@read(" in changing_cycle and "@forward(" in changing_cycle, "both calls depend on loop effects")
+
+    runner.program(
+        "global aliases formal argument",
+        """
+        int data[1]={4};
+        int current() { return data[0]; }
+        int compute(int target[]) {
+            int sum=0;
+            for (int index=0; index<3; index=index+1) {
+                sum=sum+current()+data[0];
+                target[0]=index;
+            }
+            return sum;
+        }
+        int main() { return compute(data); }
+        """,
+        ("", "10"),
+    )
+
+    runner.program(
+        "conditional memory and division",
+        """
+        int quotient(int divisor) { return 36/divisor; }
+        int main() {
+            int values[2]={4,7}, count=getint(), divisor=getint(), position=getint(), sum=0;
+            for (int index=0; index<count; index=index+1) {
+                sum=sum+quotient(divisor);
+                if (position==1) sum=sum+values[position];
+            }
+            return sum;
+        }
+        """,
+        ("0 0 1", "0"),
+        ("2 3 100000000", "24"),
+        ("2 3 1", "38"),
+    )
+
+
+def cooperating_loop_passes(runner: Runner) -> None:
+    # Three fixed indices of one object play distinct roles. Moving the read
+    # exposes a stable factor for strength reduction. The assignment to [1]
+    # must occur only when the original loop executes at least once.
+    stable: str = runner.program(
+        "guarded recurrence",
+        """
+        int read(int table[]) { return table[0]; }
+        int main() {
+            int limits[3]={getint(),11,4}, input[1]={getint()}, sum=0;
+            for (int index=1; index<limits[0]; index=index+2) {
+                int factor=read(input);
+                limits[1]=factor+1;
+                sum=sum+limits[2]+index*factor;
+            }
+            putint(sum);
+            return limits[1];
+        }
+        """,
+        ("1 5", "0\n11"),
+        ("2 5", "9\n6"),
+        ("7 5", "57\n6"),
+        ("7 -2", "-6\n255"),
+        opt="-O3",
+    )
+    cycle: str = loop_code(stable)
+    require("phi i32" in cycle and "@read(" in stable, "expected the loop and the call producing its factor")
+    for operation in ("@read(", "mul i32", "load i32", "store i32"):
+        require(operation not in cycle, f"guarded recurrence: {operation} still executes per iteration")
+
+    # A variable subscript can change the very next loop test. In particular,
+    # the loop must stop after the first iteration when position is zero.
+    changing: str = runner.program(
+        "mutable bound",
+        """
+        int read(int table[]) { return table[0]; }
+        int main() {
+            int limits[2]={4,7}, position=getint(), sum=0;
+            for (int index=0; index<limits[0]; index=index+1) {
+                sum=sum+read(limits);
+                limits[position]=1;
+            }
+            return sum;
+        }
+        """,
+        ("0", "4"),
+        ("1", "16"),
+        opt="-O2",
+    )
+    changing_cycle: str = loop_code(changing)
+    for operation in ("@read(", "load i32", "store i32"):
+        require(operation in changing_cycle, f"mutable bound: {operation} depends on the variable subscript")
+
+
+def memory_dependencies(runner: Runner) -> None:
+    # A row address is an offset inside the caller's matrix. The same read
+    # through two functions may or may not touch the cell being overwritten.
+    matrix: str = runner.program(
+        "two dimensional alias",
+        """
+        int first(int row[]) { return row[0]; }
+        int secondRow(int table[][3]) { return first(table[1]); }
+        int main() {
+            int table[2][3]={{1,2,3},{4,5,6}}, sum=0;
+            for (int index=0; index<3; index=index+1) {
+                sum=sum+secondRow(table);
+                table[0][0]=index;
+            }
+            for (int index=0; index<3; index=index+1) {
+                sum=sum+secondRow(table);
+                table[1][0]=index;
+            }
+            return sum;
+        }
+        """,
+        ("", "17"),
+    )
+    require(
+        matrix.count("@secondRow(") == 2 and loop_code(matrix).count("@secondRow(") == 1,
+        "only the write to the observed row must keep its call inside the loop",
+    )
+
+    guarded: str = runner.program(
+        "guarded dependencies",
+        """
+        float at(float values[], int position) { return values[position]; }
+        float evaluate(float values[], int indices[], int count, int divisor, int position) {
+            float sum=0.0, saved[1]={3.0};
+            for (int index=0; index<count; index=index+1) {
+                int selected=indices[position];
+                float current=at(values,selected+1/divisor);
+                saved[0]=current;
+                sum=sum+values[selected]+current;
+            }
+            return sum+saved[0];
+        }
+        int main() {
+            float values[3]={5.0,2.0,3.0};
+            int indices[2]={1,2}, count=getint(), divisor=getint(), position=getint();
+            return evaluate(values,indices,count,divisor,position);
+        }
+        """,
+        ("0 0 100000000", "3"),
+        ("2 1 0", "13"),
+        ("3 2 1", "21"),
+        inspect="evaluate",
+    )
+    for operation in ("load i32", "sdiv i32", "load float", "call float @at(", "store float"):
+        require(
+            operation in guarded and operation not in loop_code(guarded),
+            f"expected {operation} and its inputs to move together",
+        )
+
+    recursive: str = runner.program(
+        "recursive effects",
+        """
+        void change(int left[], int right[], int depth) {
+            if (depth==0) right[0]=right[0]+1;
+            else change(right,left,depth-1);
+        }
+        int main() {
+            int left[1]={5}, right[1]={7}, depth=getint(), sum=0;
+            for (int index=0; index<3; index=index+1) {
+                sum=sum+left[0]*2+right[0];
+                change(left,right,depth);
+            }
+            return sum;
+        }
+        """,
+        ("0", "54"),
+        ("1", "57"),
+        ("2", "54"),
+    )
+    require(loop_code(recursive).count("load i32") == 2, "recursive argument swaps may modify either array")
+
+
 def elimination(runner: Runner) -> None:
     unused: str = runner.program(
         "unused definitions",
@@ -677,6 +968,9 @@ def main() -> None:
                 elimination,
                 scalar,
                 strength_reduction,
+                invariant_motion,
+                cooperating_loop_passes,
+                memory_dependencies,
                 values_and_effects,
                 aliases,
                 calls,

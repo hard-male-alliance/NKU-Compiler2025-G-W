@@ -1,5 +1,7 @@
 #include <middleend/module/ir_module.h>
 #include <middleend/pass/analysis/dominance_information.h>
+#include <middleend/pass/analysis/natural_loop.h>
+#include <middleend/pass/instruction_operands.h>
 #include <middleend/pass/memory_to_register.h>
 #include <middleend/pass/optimize.h>
 
@@ -127,10 +129,92 @@ namespace
         ASSERT(merge.incomingVals.at(getLabelOperand(body->blockId)) == next);
         ASSERT(update->lhs == merge.res);
     }
+
+    // 两条入口边分别令 index 从 2 或 5 开始。循环体用未给出长度的数组形参，
+    // 外提需要先选初值、判断是否进入，再读取。这会同时改动控制流和循环头的 φ。
+    void checkMultipleEntriesAndGuard()
+    {
+        Module    module;
+        Function* function = new Function(new FuncDefInst(DataType::I32, "weightedSum"));
+        module.functions.push_back(function);
+        Operand* chooseFirst       = newRegister(*function);
+        Operand* limit             = newRegister(*function);
+        Operand* source            = newRegister(*function);
+        function->funcDef->argRegs = {{DataType::I1, chooseFirst}, {DataType::I32, limit}, {DataType::PTR, source}};
+        Block*   entry             = function->createBlock();
+        Block*   alternate         = function->createBlock();
+        Block*   header            = function->createBlock();
+        Block*   body              = function->createBlock();
+        Block*   finish            = function->createBlock();
+        Operand* headerLabel       = getLabelOperand(header->blockId);
+        Operand* bodyLabel         = getLabelOperand(body->blockId);
+        entry->insert(new BrCondInst(chooseFirst, headerLabel, getLabelOperand(alternate->blockId)));
+        alternate->insert(new BrUncondInst(headerLabel));
+        Operand* index      = newRegister(*function);
+        Operand* total      = newRegister(*function);
+        Operand* nextIndex  = newRegister(*function);
+        Operand* nextTotal  = newRegister(*function);
+        PhiInst* indexMerge = new PhiInst(DataType::I32, index);
+        PhiInst* totalMerge = new PhiInst(DataType::I32, total);
+        indexMerge->addIncoming(getImmeI32Operand(2), getLabelOperand(entry->blockId));
+        indexMerge->addIncoming(getImmeI32Operand(5), getLabelOperand(alternate->blockId));
+        indexMerge->addIncoming(nextIndex, bodyLabel);
+        totalMerge->addIncoming(getImmeI32Operand(0), getLabelOperand(entry->blockId));
+        totalMerge->addIncoming(getImmeI32Operand(0), getLabelOperand(alternate->blockId));
+        totalMerge->addIncoming(nextTotal, bodyLabel);
+        header->insert(indexMerge);
+        header->insert(totalMerge);
+        Operand* done = newRegister(*function);
+        header->insert(new IcmpInst(DataType::I32, ICmpOp::SGE, index, limit, done));
+        // 故意让“假”这一边指向循环体，检查复制初始判断时是否也保留了方向。
+        header->insert(new BrCondInst(done, getLabelOperand(finish->blockId), bodyLabel));
+        Operand* factor  = newRegister(*function);
+        Operand* product = newRegister(*function);
+        body->insert(new LoadInst(DataType::I32, source, factor));
+        body->insert(new ArithmeticInst(Operator::MUL, DataType::I32, index, factor, product));
+        body->insert(new ArithmeticInst(Operator::ADD, DataType::I32, total, product, nextTotal));
+        body->insert(new ArithmeticInst(Operator::ADD, DataType::I32, index, getImmeI32Operand(1), nextIndex));
+        body->insert(new BrUncondInst(headerLabel));
+        finish->insert(new RetInst(DataType::I32, total));
+
+        optimize(module, 2);
+        const std::vector<Analysis::NaturalLoop> loops = Analysis::findNaturalLoops(*function);
+        ASSERT(loops.size() == 1 && loops.front().entries.size() == 1);
+        const Block&   join      = *loops.front().entries.front();
+        const Operand* joinLabel = getLabelOperand(join.blockId);
+        ASSERT(indexMerge->incomingVals.size() == 2 && indexMerge->incomingVals.at(bodyLabel) == nextIndex);
+        const BrCondInst& initialChoice = *static_cast<BrCondInst*>(entry->insts.back());
+        const Block&      before        = *function->getBlock(labelNumber(initialChoice.trueTar));
+        ASSERT(before.insts.back()->opcode == Operator::BR_COND);
+        const BrCondInst& guard = *static_cast<BrCondInst*>(before.insts.back());
+        ASSERT(guard.trueTar == joinLabel);
+        const Block& work = *function->getBlock(labelNumber(guard.falseTar));
+        ASSERT(work.insts.front()->opcode == Operator::LOAD);
+        const Analysis::ControlFlowGraph& graph = *Analysis::analysisManager.get<Analysis::ControlFlowGraph>(*function);
+        ASSERT(graph.hasReachableCycle);
+        bool foundProduct = false;
+        for (const std::pair<const size_t, Block*>& block : function->blocks)
+        {
+            for (Instruction* instruction : block.second->insts)
+            {
+                if (block.second == body)
+                    ASSERT(instruction->opcode != Operator::MUL && instruction->opcode != Operator::LOAD);
+                if (instruction->opcode != Operator::PHI) continue;
+                const PhiInst& merge = *static_cast<PhiInst*>(instruction);
+                // 每条进入该块的边都要有一项，也只能有一项。
+                ASSERT(merge.incomingVals.size() == graph.predecessors[block.first].size());
+                for (size_t predecessor : graph.predecessors[block.first])
+                    ASSERT(merge.incomingVals.count(getLabelOperand(predecessor)) == 1);
+                if (merge.res == product) foundProduct = block.second == header;
+            }
+        }
+        ASSERT(foundProduct);
+    }
 }  // namespace
 
 int main()
 {
     checkSparseGraphAndEscapingAddress();
     checkReadBeforeWriteOnSelfLoop();
+    checkMultipleEntriesAndGuard();
 }

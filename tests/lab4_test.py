@@ -422,6 +422,110 @@ def scalar(runner: Runner) -> None:
     )
 
 
+def strength_reduction(runner: Runner) -> None:
+    # Inspect the cycle, not the entire function: a runtime coefficient and
+    # step legitimately require a multiplication before the first iteration.
+    ascending: str = runner.program(
+        "nonzero start",
+        """
+        int main() {
+            int limit=getint(), sum=0;
+            for (int index=3; index<limit; index=index+2) sum=sum+(7*index+1);
+            return sum;
+        }
+        """,
+        ("3", "0"),
+        ("4", "22"),
+        ("9", "108"),
+    )
+    descending: str = runner.program(
+        "decreasing induction",
+        """
+        int main() {
+            int step=getint(), scale=getint(), sum=0;
+            for (int index=7; index>0; index=index-(step+1)) sum=sum+(index-1)*(scale+1);
+            putint(sum);
+            return 0;
+        }
+        """,
+        ("1 2", "36\n0"),
+        ("2 -3", "-18\n0"),
+        ("1 2147483646", "-12\n0"),
+    )
+    paths: str = runner.program(
+        "two backedges",
+        """
+        int main() {
+            int index=0, limit=getint(), sum=0;
+            while (index<limit) {
+                sum=sum+index*5;
+                if (index%3==0) { index=index+1; continue; }
+                index=index+2;
+            }
+            return sum;
+        }
+        """,
+        ("0", "0"),
+        ("7", "70"),
+    )
+    merged: str = runner.program(
+        "merged steps",
+        """
+        int main() {
+            int limit=getint(), stride=getint(), index=0, sum=0;
+            while (index<limit) {
+                sum=sum+index*7;
+                if (index%3==0) index=index+stride+1;
+                else index=index+1;
+            }
+            return sum;
+        }
+        """,
+        ("0 1", "0"),
+        ("9 1", "168"),
+        ("9 2", "63"),
+    )
+    nested: str = runner.program(
+        "nested subscript",
+        """
+        int main() {
+            int values[8]={1,2,3,4,5,6,7,8}, sum=0, count=getint();
+            for (int row=0; row<count; row=row+1)
+                for (int column=0; column<3; column=column+1)
+                    sum=sum+values[2*column+row];
+            return sum;
+        }
+        """,
+        ("0", "0"),
+        ("3", "36"),
+    )
+    for name, body in (
+        ("ascending", ascending),
+        ("descending", descending),
+        ("paths", paths),
+        ("merged", merged),
+        ("nested", nested),
+    ):
+        cycle: str = loop_code(body)
+        require(bool(cycle) and "mul i32" not in cycle, f"{name}: expected an additive recurrence in the loop")
+
+    runner.program(
+        "nonlinear induction",
+        """
+        int main() {
+            int count=getint(), sum=0, index=1;
+            for (int round=0; round<count; round=round+1) {
+                sum=sum+index*index+round*index;
+                index=index*2;
+            }
+            return sum;
+        }
+        """,
+        ("0", "0"),
+        ("4", "119"),
+    )
+
+
 def elimination(runner: Runner) -> None:
     unused: str = runner.program(
         "unused definitions",
@@ -572,6 +676,7 @@ def main() -> None:
                 promotion,
                 elimination,
                 scalar,
+                strength_reduction,
                 values_and_effects,
                 aliases,
                 calls,

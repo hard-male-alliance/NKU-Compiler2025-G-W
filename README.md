@@ -239,19 +239,55 @@ python3 test.py --stage=llvm --group=Advanced --opt=0
 
 ## Lab4. 中间代码优化
 
-优化器直接改写中端的函数、基本块和指令。入口在 [optimize.cpp](middleend/pass/optimize.cpp)。
+按《代码优化》第 2、3 页选项整理。默认及 `-O0` 保留前端生成的中间表示（Intermediate
+Representation，IR）；`-O`、`-O1`、`-O2`、`-O3` 均执行 [同一条优化流水线](middleend/pass/optimize.cpp)。
+`-llvm` 和两种架构的 `-S` 共享优化结果。
 
-| 选项 | 行为 |
+| 评分项 | 在代码中看什么 |
 | --- | --- |
-| 默认、`-O0` | 保留 Lab3 生成的 IR，便于对照 |
-| `-O`、`-O1` | 清理控制流，用 `mem2reg` 构造静态单赋值形式（SSA），执行公共子表达式消除、跨访存常量传播、统一返回、死代码消除、循环不变量外提和整数表达式重组 |
-| `-O2` | 在标量提升后增加有代码量预算的函数内联，再执行后续过程内优化 |
-| `-O3` | 在循环和整数优化后追加一轮稀疏条件常量传播（SCCP），清理新出现的常量分支 |
+| 0.5：控制流图与不可达代码删除 | [建图](middleend/pass/analysis/control_flow_graph.cpp)只看每块第一条终结指令；[清理](middleend/pass/remove_unreachable_code.cpp)从入口出发，删除走不到的块并修正合流输入。 |
+| 0.5：删除无人使用的定义 | [使用次数与工作表](middleend/pass/remove_unused_definitions.cpp)：划掉末尾的乘法后，它读取的加法也可能变成零次使用。输入、输出和写内存等动作仍然保留。 |
+| 0.5：同块内存提升 | [内存提升](middleend/pass/memory_to_register.cpp)的 `needsIncomingValue`：同一块里先写后读，直接用最近写入的值。 |
+| 0.5：完整内存提升 | [支配树](utils/dominance_analyzer.cpp)和[支配边界](middleend/pass/analysis/dominance_information.cpp)帮助确定在哪里插入 φ，再沿树重命名，得到静态单赋值形式（Static Single Assignment，SSA）。 |
+| 1.5：标量公共子表达式删除（Common Subexpression Elimination，CSE） | [表达式表](middleend/pass/common_subexpression_elimination.cpp)检查算式相同，再检查先前计算是否必经，区分父块和两个平行分支。 |
+| 加分 2：循环归纳变量强度削弱（Induction Variable Strength Reduction） | [递推式](middleend/pass/induction_variable_strength_reduction.cpp)用初值和每条回边的差分替代循环内的整数乘法。 |
+| 加分 1：循环不变量外提（Loop Invariant Code Motion，LICM），内存操作和调用 | [内存与调用分析](middleend/pass/analysis/memory_effects.cpp)判断读写能否相互影响；[外提](middleend/pass/loop_invariant_code_motion.cpp)根据首次进入条件安排读取、独占写入和纯函数或只读函数调用。 |
+
+### 答辩演示：一份源码看四个现象
+
+打开 [examples/optimization.sy](examples/optimization.sy)。下列命令用本编译器生成两份 IR，
+再让 Clang 以 `-O0` 链接运行，便于直接观察本项目做出的改写。
+
+```bash
+make
+mkdir -p .temp
+for level in 0 1; do
+    bin/compiler -llvm -O"$level" examples/optimization.sy -o ".temp/optimization-O$level.ll"
+    clang -O0 -Wno-override-module ".temp/optimization-O$level.ll" \
+        .cache/build/default/lib/libsysy_x86.a -o ".temp/optimization-O$level"
+    printf '9 1\n' | ".temp/optimization-O$level"
+    printf '0 100000000\n' | ".temp/optimization-O$level"
+done
+diff -u .temp/optimization-O0.ll .temp/optimization-O1.ll
+```
+
+| 函数名 | 输入 `9 1` 时的输出 | 对照优化前后的 IR |
+| --- | ---: | --- |
+| `sharedProduct` | 30 | 三处乘法变成一处。两个分支都能读到分支前的乘积。 |
+| `progression` | 108 | `index` 依次取 3、5、7；`7 * index + 1` 依次是 22、36、50。找循环头里的初值 22 和回边上的 `add` 14。 |
+| `stableMemory` | 145 | `load`、`store` 和 `call @twiceAt` 在首次条件为真时执行一次，循环体使用它们的结果。 |
+| `changingMemory` | 93 | 调用者把同一个数组传了两次，本轮的写入会改变下轮的读取。三种操作都留在循环中。 |
+
+第二组输入输出依次为 `30、0、0、0`。循环执行零次，即使下标很大，也只在进入循环体的路径上才访问元素。
+阅读 IR 时按跳转标签追踪回边：新建的入口块可能打印在循环之后，执行顺序由跳转决定。
+
+### 验证
 
 ```bash
 make test
 python3 optimize_test.py                    # 原课堂脚本
 python3 tests/lab4_test.py                 # 全部 11 个优化样例，IR 写入 test_output/
+python3 tests/lab4_test.py --suite properties  # 运行答辩示例，核对结果与 IR 中指令的位置
 python3 tests/lab4_test.py --functional 3  # 使用 -O3 执行 Basic 和 Advanced
 python3 tests/lab4_differential.py         # 生成程序，与独立编译的 C 版本对照
 python3 tests/lab4_differential.py --seed 9
@@ -273,7 +309,7 @@ diff -u .temp/before.ll .temp/after.ll
 ```
 
 对比循环头的 `phi`：初次进入时取初值，下一轮取回边上的更新值。
-自动测试还覆盖数组别名、短路副作用、零次循环中的除法和动态张量形状检查。
+自动测试还覆盖多条回边、负步长、二维子数组别名、递归调用的读写影响、提前退出和动态张量形状检查。
 算法、实验数据及复现方法见 [Lab4 实现与验证](doc/ir-lab4.txt)。
 
 ## Lab5. 后端代码生成

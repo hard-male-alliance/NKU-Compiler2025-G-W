@@ -17,6 +17,10 @@ Cross assemblers, linkers and QEMU are external consumers of the output.
 the CLI status goes to stderr. -O0, -O/-O1, -O2 and -O3 select the same
 middle-end pipelines as -llvm. Every level gets native instruction selection.
 
+As of 2026-12-20 the positive levels share the selected Lab4 exercises.
+The measurements below describe the 2026-12-14 pipeline. See ir-lab4.txt
+for the current examples and execution results on both targets.
+
 The registered targets in backend/targets/{riscv64,aarch64} run:
 
   DirectISel -> FrameLowering -> [AArch64 combine] -> LinearScanRA

@@ -13,6 +13,11 @@ from pathlib import Path
 
 from lab4_test import ROOT, Runner, build, tool_options
 
+# 差分测试（differential testing）让两条不同的编译路径处理同一个程序，再对照运行结果。
+# 读 compare：程序正文既能当 C 读，也在本项目的 SysY 范围内。先交给 Clang 作为 C 编译，
+# 再交给本项目按各档优化编译。输入相同，比较每个函数的返回值和它对全局变量 total 的影响。
+# --seed 9 固定“如何拼出函数”；VECTORS 决定“给这份函数哪些输入”。两者分开才能复现同一条路。
+
 # Input value, trip count, unconditional divisor, guarded divisor. Zero
 # divisors distinguish a skipped operation from incorrect speculation.
 VECTORS = (
@@ -70,6 +75,8 @@ def function(seed: int) -> str:
     def effect() -> str:
         return f"bump({choice('a b local')},{choice('a b local')},idx,{operand()})"
 
+    # 只从预先设计的语句形状里抽取，保留分支、提前退出、数组别名等会影响优化的组合。
+    # 例如 guard 可以等于 0，原本只有 guard != 0 才做的除法若被移到判断前，就改变了行为。
     chunks = [
         f"if ({cond()}) {{ {change()} {change()} }} else {{ {change()} }}",
         f"if (({cond()} && {effect()}) || ({cond()} && {effect()})) {{ {change()} }} else {{ {change()} }}",
@@ -105,6 +112,8 @@ int f{seed}(int seed, int n, int divisor, int guard) {{
 
 
 def source(seeds: range) -> str:
+    # main 为每个生成的函数打印一行“返回值 total”。bump 会同时改数组和全局变量，
+    # 这样即使错误移动一个调用恰巧保住了返回值，也能从第二列观察到它的影响。
     code = """
 int total;
 int twist(int a, int b) {
@@ -156,6 +165,7 @@ def compare(runner: Runner, seeds: range, levels: list[int]) -> None:
         ]
     )
     inputs = [" ".join(map(str, vector)) + "\n" for vector in VECTORS]
+    # oracle 是按输入查答案的表。一次算好 C 版本的结果，各优化级别都对照同一张表。
     oracle = {stdin: execute(reference, stdin) for stdin in inputs}
     for level in levels:
         sy = work / f"O{level}.sy"

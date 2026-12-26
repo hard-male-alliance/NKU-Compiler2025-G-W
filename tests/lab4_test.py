@@ -14,6 +14,12 @@ from dataclasses import dataclass, replace
 from itertools import zip_longest
 from pathlib import Path
 
+# Lab4 的例子可以从两个方向读。先看 walkthrough：它用 examples/optimization.sy 核对
+# doc/lab4-reading.md 后半段的四个现象。再用下面的函数名找只改变一个条件的对照程序：
+#   promotion → 合流（φ）在哪出现？   elimination → 哪些指令能划掉？
+#   scalar → 哪些算式可以复用？        strength_reduction → 步长和入口改变时怎么算？
+#   invariant_motion、memory_dependencies → 一次读取能提到哪里？哪次写入会干扰它？
+# runner.program 内的多行字符串就是待编译的 SysY，后面的每对字符串是一次运行的输入和预期结果。
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "testcase" / "optimize"
 RUNTIME_DIR = ROOT / ".cache/build/default/lib"
@@ -47,6 +53,8 @@ def execute(exe: Path, stdin: str, expected: str, timeout: int = 1) -> None:
     require(result.returncode >= 0, f"{exe.name}: signal {-result.returncode} on input {stdin[:100]!r}")
 
     # The last line of a SysY golden is the exit status, even for empty stdout.
+    # 例如 EXAMPLE_RUNS 中 30、108、145、93 是四次 putint 的输出，最后的 0 来自 main 的 return。
+    # 若例子只有 return 22;，预期结果只写 "22"，它表示退出状态，终端上没有打印数字。
     actual = result.stdout.splitlines() + [str(result.returncode)]
     golden = expected.splitlines()
 
@@ -69,6 +77,8 @@ class Runner:
     timeout: int = 1
 
     def compile(self, source: Path, opt: str) -> tuple[Path, Path]:
+        # 这里用两次编译器。先用项目的 compiler 按指定级别 opt 生成 .ll，再让 Clang 以 -O0
+        # 链接运行库，得到能在本机运行的文件。下面核对指令形状时读的是第一步产生的 .ll。
         ir = self.work / (source.stem + ".ll")
         exe = self.work / source.stem
         build([str(self.compiler), "-llvm", opt, str(source), "-o", str(ir)], timeout=10)
@@ -129,6 +139,9 @@ def fixtures(runner: Runner, directory: Path = FIXTURES, opt: str = "-O1") -> No
 
 def loop_code(body: str) -> str:
     """Find blocks with a nonempty path back to themselves, independent of printing order."""
+    # 把每个标签和下一个标签之间的文字看作一块，只取 "label %..." 后的跳转目标作边。
+    # 从某个块出发至少走一步还能回到自己，它就在环上。例如 stableMemory 的 Block6
+    # 虽然印在循环之后，但沿 6 → 7 → 2 进入循环后，回边只去 2，故 6 属于循环外。
     parts = re.split(r"^(\w+):", body, flags=re.MULTILINE)
     blocks = dict(zip(parts[1::2], parts[2::2]))
     edges = {name: re.findall(r"label %(\w+)", code) for name, code in blocks.items()}
@@ -150,6 +163,8 @@ def loop_code(body: str) -> str:
 
 def walkthrough(runner: Runner) -> None:
     """Keep the live defense example in sync with the transformations it explains."""
+    # 先看两份程序对相同输入能否交出相同答案，再看优化具体改了哪里。只看 108 会漏掉
+    # “仍在每一轮做乘法”的情况；只找 +14 又看不出循环多跑了一轮。两个问题都值得问。
     original: str = runner.run(OPTIMIZATION_EXAMPLE, *EXAMPLE_RUNS, opt="-O0")
     optimized: str = runner.run(OPTIMIZATION_EXAMPLE, *EXAMPLE_RUNS, opt="-O1")
     require(function_body(original, "sharedProduct").count("mul i32") == 3, "expected three source products")
@@ -301,6 +316,8 @@ def values_and_effects(runner: Runner) -> None:
 
 
 def aliases(runner: Runner) -> None:
+    # probe(a,a,0) 里 b[0] 和 a[0] 是同一格，所以 k + a[0] 是 42 + 37。
+    # 换成 probe(a,b,0)，写 b[0] 之后读 a[0] 仍是 42，结果是 84。两个参数名本身说明不了这一点。
     runner.program(
         "formal alias",
         """
@@ -472,6 +489,8 @@ def strength_reduction(runner: Runner) -> None:
         ("2 -3", "-18\n0"),
         ("1 2147483646", "-12\n0"),
     )
+    # 先读两条回边，再读两种步长先汇合的情况。输入 7 时 index 依次取 0、1、3、4、6，
+    # 每轮累加 5 * index，得到 70。continue 经自己的回边带回 +1，另一条回边带回 +2。
     paths: str = runner.program(
         "two backedges",
         """
@@ -705,6 +724,9 @@ def cooperating_loop_passes(runner: Runner) -> None:
     # Three fixed indices of one object play distinct roles. Moving the read
     # exposes a stable factor for strength reduction. The assignment to [1]
     # must occur only when the original loop executes at least once.
+    # 结合 doc/lab4-reading.md 最后一组循环推演：输入 7 5，index 取 1、3、5。
+    # 外提得到固定的 factor = 5，乘积可从 5 开始每次加 10。三轮加 (4+5)、(4+15)、(4+25)，
+    # 打印 57，返回改写后的 limits[1] 即 6。输入 1 5 连第一轮都跳过，limits[1] 则保留 11。
     stable: str = runner.program(
         "guarded recurrence",
         """
@@ -758,6 +780,8 @@ def cooperating_loop_passes(runner: Runner) -> None:
 def memory_dependencies(runner: Runner) -> None:
     # A row address is an offset inside the caller's matrix. The same read
     # through two functions may or may not touch the cell being overwritten.
+    # 顺着两层调用读到的是 table[1][0]。第一段循环读 4、4、4，第二段读 4、0、1。
+    # 六个数相加得 17。两次调用中，前一次能挪到循环外，后一次要观察上一轮的写入。
     matrix: str = runner.program(
         "two dimensional alias",
         """
@@ -814,6 +838,8 @@ def memory_dependencies(runner: Runner) -> None:
             f"expected {operation} and its inputs to move together",
         )
 
+    # 每次递归把实参数组交换一次，偶数层时改 right，奇数层时改 left。跟踪一次调用还不够，
+    # 要把两个位置都记进 change 的读写摘要。可对照 memory_effects.cpp 中的 pending 循环。
     recursive: str = runner.program(
         "recursive effects",
         """

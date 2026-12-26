@@ -8,6 +8,14 @@
 
 namespace ME
 {
+    // 从文件末尾 runOnFunction 看遍历顺序，再回到 describeExpression 和
+    // findReusableResult 看怎样查表。拿 examples/optimization.sy 的 sharedProduct 试算：
+    //   内存提升后（用 L、R 表示形参 left、right）       复用后
+    //   Block1: p = L * R; if (L < R) 去 2，否则去 3     保留 p = L * R
+    //   Block2: q = R * L; return p + q                  改成 return p + p
+    //   Block3: r = L * R; return p - r                  改成 return p - p
+    // 原始 IR 用不同的 load 读取同一形参。内存提升把那些临时名字换成 L、R，
+    // 这时比较输入就能认出重复乘法。最后一行保留了减法，化简 p - p 是另一项优化。
     namespace
     {
         // 判断两个算式能否共用结果，需要依次回答两个问题：
@@ -28,6 +36,8 @@ namespace ME
             {
                 // OperandFactory 为相同的操作数返回同一个对象。本表仅属于一个函数，
                 // 其中每个寄存器只定义一次，因此比较指针就能判断是不是同一个输入。
+                // 按字段试一遍：L+R 和 L*R 的 operation 不同；L<R 和 L>R 都是 ICMP，
+                // 输入也一样，靠 qualifier 里保存的比较条件（predicate）分开。
                 if (operation != other.operation || inputType != other.inputType || qualifier != other.qualifier ||
                     firstInput != other.firstInput || secondInput != other.secondInput)
                     return false;
@@ -41,7 +51,9 @@ namespace ME
         };
 
         // 哈希表（hash table）先按散列值缩小查找范围，再用上面的 == 精确比较。
-        // 散列值相同的两个不同算式只会多做一次比较，仍能分清。
+        // 同一个键必须算出同一个散列值：例如两个 GEP 指令对象的地址各不相同，
+        // 这里和 == 一样取出维度和下标内容来算。反过来，若两个不同的键恰好
+        // 得到同一散列值，查找时还会用 == 把它们分开。
         struct ExpressionHash
         {
             template <typename Field>
@@ -72,20 +84,27 @@ namespace ME
         {
             // 交换律允许把 price * count 和 count * price 写成同一种查表形式。
             // std::less 提供统一的指针顺序，只改变键中副本的次序，原指令保持原样。
+            // 这个次序和 L、R 的运行时大小无关，目的是让 (L,R) 与 (R,L) 排完完全相同。
             // 减法和除法必须区分左右输入，所以只有满足交换律的运算才走这一步。
             if (interchangeable && std::less<Operand*>{}(right, left)) std::swap(left, right);
+            // 下方的 return {...} 按 Expression 中的字段顺序填表。这里第五项填入
+            // qualifier，没写出的第六项 addressCalculation 采用默认值 nullptr。
             return {operation, inputType, left, right, comparisonCondition};
         }
 
-        // 只为 isScalarOperation 认可的指令建键。算地址只依赖基址与下标，
-        // 而读取地址中的值还取决于期间有没有写入，因此 load 和 call 留给访存分析。
+        // 只为 isScalarOperation 认可的指令建键。例如读 a[i]、写 a[i] = 9、再读 a[i]：
+        // 同一数组、同一下标，两次算地址（getelementptr，GEP）的结果可以共用，
+        // 两次读到的数字却可能不同。因此这里给 GEP 建键，load 和 call 留给访存分析。
         Expression describeExpression(const Instruction& instruction)
         {
+            // 先按 opcode 识别指令种类，再用 static_cast 把通用的 Instruction 看成对应
+            // 子类，才能读取该种指令特有的字段。最后的 default 对应筛选后剩下的算术指令。
             const Operator operation = instruction.opcode;
             switch (operation)
             {
                 case Operator::ICMP:
                 {
+                    // a == b、a != b 都可以左右交换；a < b 直接交换就变成了 b < a。
                     const IcmpInst& comparison = static_cast<const IcmpInst&>(instruction);
                     const bool      symmetric  = comparison.cond == ICmpOp::EQ || comparison.cond == ICmpOp::NE;
                     return binaryExpression(operation,
@@ -119,6 +138,8 @@ namespace ME
                 }
                 case Operator::ZEXT:
                 {
+                    // 零扩展（zero extension）在高位补 0。除了原来的输入类型 from，
+                    // 还要记录扩展到了多少位 to。下面两种浮点与整数的转换则各有固定类型。
                     const ZextInst& extension = static_cast<const ZextInst&>(instruction);
                     return {operation, extension.from, extension.src, nullptr, static_cast<int>(extension.to)};
                 }
@@ -145,11 +166,15 @@ namespace ME
 
         using ExpressionTable = std::unordered_map<Expression, PreviousCalculation, ExpressionHash>;
 
-        // 表中为每种算式保留一个可复用的计算结果。返回空指针表示要保留当前指令。
+        // 表里每个键只对应一个候选。例如 sharedProduct 查询整数乘法这一行：
+        //   (MUL, I32, 排好序的 L 和 R) → {blockNumber: 1, result: p}
+        // 返回 p 表示“删掉当前指令，以后直接用 p”；返回空指针表示“保留当前指令”。
         Operand* findReusableResult(ExpressionTable& previousCalculations,
             const Analysis::DominanceInformation& dominance, const Expression& expression, PreviousCalculation current)
         {
-            // 首次出现就直接登记。try_emplace 的第二个返回值表示是否刚插入了新记录。
+            // try_emplace 遇到新键就登记 current，遇到旧键就保留旧记录。
+            // insertion.second 回答“这一行刚刚插入吗？”；insertion.first 指向这一行，
+            // 所以 insertion.first->second 取出的是这一行的值 PreviousCalculation。
             const std::pair<ExpressionTable::iterator, bool> insertion =
                 previousCalculations.try_emplace(expression, current);
             if (insertion.second) return nullptr;
@@ -157,9 +182,13 @@ namespace ME
             PreviousCalculation& previous = insertion.first->second;
             if (dominance.dominates(previous.blockNumber, current.blockNumber)) return previous.result;
 
-            // 例如 if 的两臂分别计算相同的乘积，走 else 时可能从未进入 then。
-            // 深度优先遍历一旦离开 then 的支配子树就不会再回来，旧结果对后续块
-            // 都不可用；用本次结果接替它，供当前子树查询。
+            // 为什么一行只记一个候选？对照 tests/lab4_test.py 的 “sibling products”：
+            // 乘法只出现在 if 的两臂。假设先处理 else，再处理 then，查到的乘积来自 else，
+            // 而走 then 的路径绕开了 else，故两条乘法都保留。此时表项改指向 then。
+            //
+            // 这个覆盖依赖下方的深度优先顺序：当旧块未支配当前块时，旧块的整棵支配子树
+            // 已经访问完，之后也用不上它。反过来，若分支前有 p（开头的例子），上面的
+            // return 会先返回 p，表里一直留着 p，所以处理完一臂，另一臂照样可以用 p。
             previous = current;
             return nullptr;
         }
@@ -173,6 +202,8 @@ namespace ME
         ExpressionTable previousCalculations;
         Replacements    replacements;
 
+        // 两张表的方向不同：previousCalculations 由“算式”找“之前的结果”，
+        // replacements 由“要删的结果名”找“改用的名字”。开头的例子会登记 q → p、r → p。
         // 支配（dominance）指：从入口到达后一个块的每条路径都经过前一个块。
         // 从入口 0 开始，先看父块，再逐棵处理子树，块内则按原有指令顺序扫描。
         // 这样查表命中时，提供结果的指令在同一块内一定更早；跨块时还要验证支配关系。
@@ -181,14 +212,16 @@ namespace ME
         {
             const size_t blockNumber = pendingBlocks.back();
             pendingBlocks.pop_back();
+            // pendingBlocks 当栈用，后放进来的先处理。若孩子依次压入 2、3，接着会处理
+            // 3 和它的所有后代，最后才轮到 2。这个次序用于分析；运行程序时只走选中的分支。
             const std::vector<int>& children = dominance.getDominatorTree()[blockNumber];
             pendingBlocks.insert(pendingBlocks.end(), children.begin(), children.end());
 
             eraseInstructionsIf(*function.getBlock(blockNumber), [&](Instruction* instruction) -> bool {
                 if (!isScalarOperation(instruction)) return false;
 
-                // 先替换输入，再查表。若 second 已换成 first，那么 second + 1
-                // 和 first + 1 在本轮就能继续合并，整条重复计算链都能消掉。
+                // 先替换输入，再查表。若 q 已换成 p，那么 q + 1 和 p + 1 在本轮
+                // 就能继续合并。Operand*& 让赋值直接改写当前指令的输入位置。
                 forEachUse(instruction, [&](Operand*& input) -> void { input = replacements.resolve(input); });
                 const Expression          expression = describeExpression(*instruction);
                 const PreviousCalculation current{blockNumber, resultOf(instruction)};

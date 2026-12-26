@@ -239,6 +239,29 @@ python3 test.py --stage=llvm --group=Advanced --opt=0
 
 ## Lab4. 中间代码优化
 
+**第一次读中端，从 [Lab4 中文跟读：存放 x 的那格内存消失后，函数怎么返回 x？](doc/lab4-reading.md) 开始。**
+只要会读赋值、`if` 和 `return`，就能拿 [这三个小函数](examples/lab4_basics.sy) 对着源码走一遍。
+把两份 `.ll` 并排打开，先搜 `@straight`，再搜 `@choose`、`@knownBranch`：
+
+```bash
+make
+mkdir -p .temp/lab4
+bin/compiler -llvm -O0 examples/lab4_basics.sy -o .temp/lab4/before.ll
+bin/compiler -llvm -O1 examples/lab4_basics.sy -o .temp/lab4/after.ll
+```
+
+| 先猜，再对照 | 在 `after.ll` 里找什么 | 接着读哪段源码 |
+| --- | --- | --- |
+| `straight()` 返回 7。两次读 `x`，各读到谁？ | `add i32 4, 3` 直接用 4，`ret` 直接用加法结果。 | [`Renaming::rewrite`](middleend/pass/memory_to_register.cpp) |
+| `choose(0)` 返回 1，`choose(1)` 返回 2。两次调用怎样共用同一份代码？ | `phi` 按来路选 1 或 2。再追问 `(x+10)*3` 为什么消失了。 | [按箭头找路](middleend/pass/analysis/control_flow_graph.h) → [按使用次数删计算](middleend/pass/remove_unused_definitions.cpp) |
+| `knownBranch(6)` 返回 10。为什么块号从 2 跳到 4？ | `take` 的值确定后，只剩加法那条路。 | [`resolveKnownBranches` 与 `MergeRepair`](middleend/pass/remove_unreachable_code.cpp) |
+
+读 C++ 时，从 [`main.cpp`](main.cpp) 搜 `ME::optimize`，再按 [`optimize.cpp`](middleend/pass/optimize.cpp)
+里标出的步骤进各文件的 `runOnFunction`。[源码速查](doc/lab4-reading.md#源码速查) 解释常见 C++ 写法，
+[断点示例](doc/lab4-reading.md#断点) 可以在编译器里亲眼看到两次读取被换成同一个名字。
+
+### 实验项与源码
+
 按《代码优化》第 2、3 页选项整理。默认及 `-O0` 保留前端生成的中间表示（Intermediate
 Representation，IR）；`-O`、`-O1`、`-O2`、`-O3` 均执行 [同一条优化流水线](middleend/pass/optimize.cpp)。
 `-llvm` 和两种架构的 `-S` 共享优化结果。
@@ -248,7 +271,7 @@ Representation，IR）；`-O`、`-O1`、`-O2`、`-O3` 均执行 [同一条优化
 | 0.5：控制流图与不可达代码删除 | [建图](middleend/pass/analysis/control_flow_graph.cpp)只看每块第一条终结指令；[清理](middleend/pass/remove_unreachable_code.cpp)从入口出发，删除走不到的块并修正合流输入。 |
 | 0.5：删除无人使用的定义 | [使用次数与工作表](middleend/pass/remove_unused_definitions.cpp)：划掉末尾的乘法后，它读取的加法也可能变成零次使用。输入、输出和写内存等动作仍然保留。 |
 | 0.5：同块内存提升 | [内存提升](middleend/pass/memory_to_register.cpp)的 `needsIncomingValue`：同一块里先写后读，直接用最近写入的值。 |
-| 0.5：完整内存提升 | [支配树](utils/dominance_analyzer.cpp)和[支配边界](middleend/pass/analysis/dominance_information.cpp)帮助确定在哪里插入 φ，再沿树重命名，得到静态单赋值形式（Static Single Assignment，SSA）。 |
+| 0.5：完整内存提升 | [必经关系与支配边界](middleend/pass/analysis/dominance_information.h) → [计算支配树和边界](utils/dominance_analyzer.cpp) → [放置 φ 并沿树重命名](middleend/pass/memory_to_register.cpp)，得到静态单赋值形式（Static Single Assignment，SSA）。 |
 | 1.5：标量公共子表达式删除（Common Subexpression Elimination，CSE） | [表达式表](middleend/pass/common_subexpression_elimination.cpp)检查算式相同，再检查先前计算是否必经，区分父块和两个平行分支。 |
 | 加分 2：循环归纳变量强度削弱（Induction Variable Strength Reduction） | [递推式](middleend/pass/induction_variable_strength_reduction.cpp)用初值和每条回边的差分替代循环内的整数乘法。 |
 | 加分 1：循环不变量外提（Loop Invariant Code Motion，LICM），内存操作和调用 | [内存与调用分析](middleend/pass/analysis/memory_effects.cpp)判断读写能否相互影响；[外提](middleend/pass/loop_invariant_code_motion.cpp)根据首次进入条件安排读取、独占写入和纯函数或只读函数调用。 |
@@ -275,7 +298,7 @@ diff -u .temp/optimization-O0.ll .temp/optimization-O1.ll
 | --- | ---: | --- |
 | `sharedProduct` | 30 | 三处乘法变成一处。两个分支都能读到分支前的乘积。 |
 | `progression` | 108 | `index` 依次取 3、5、7；`7 * index + 1` 依次是 22、36、50。找循环头里的初值 22 和回边上的 `add` 14。 |
-| `stableMemory` | 145 | `load`、`store` 和 `call @twiceAt` 在首次条件为真时执行一次，循环体使用它们的结果。 |
+| `stableMemory` | 145 | 在 `Block6` 找 `call i32 @twiceAt`、`store` 和 `load`：首次条件为真才执行一次，回边直达 `Block2`。 |
 | `changingMemory` | 93 | 调用者把同一个数组传了两次，本轮的写入会改变下轮的读取。三种操作都留在循环中。 |
 
 第二组输入输出依次为 `30、0、0、0`。循环执行零次，即使下标很大，也只在进入循环体的路径上才访问元素。

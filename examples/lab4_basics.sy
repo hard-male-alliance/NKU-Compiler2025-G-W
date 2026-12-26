@@ -1,0 +1,41 @@
+// Lab4 第一遍：先按普通 C 程序读，猜猜 main 会打印什么，再对照两份 IR。
+// 生成命令和逐行讲解在 doc/lab4-reading.md。按函数名找，先看 straight。
+
+// ① 每次读 x 之前，在同一段直线代码里都能找到最近的写入。
+//    第一处读（x + 3）取 4，第二处读（return）取那次加法的结果。
+int straight() {
+    int x = 4;
+    x = x + 3;
+    return x;
+}
+
+// ② 两条路汇合时，x 的值要看刚才从哪里来：直接过来取 1，绕进 if 取 2。
+//    discarded 读了 x，谁又会读 discarded？留意加法和乘法是按什么顺序消失的。
+int choose(int flag) {
+    int x = 1;
+    if (flag) x = 2;
+    int discarded = (x + 10) * 3;
+    return x;
+}
+
+// ③ 仍然有两条路，条件却来自一次固定的写入。
+//    把 take 的读操作换成 1 后，沿着跳转走一遍，看看哪一条路还通。
+int knownBranch(int n) {
+    int take = 1;
+    int x;
+    if (take) x = n + 4;
+    else x = n - 4;
+    return x;
+}
+
+int main() {
+    putint(straight());
+    putch(10);  // 10 是换行符的编码。
+    putint(choose(0));
+    putch(10);
+    putint(choose(1));
+    putch(10);
+    putint(knownBranch(6));
+    putch(10);
+    return 0;
+}

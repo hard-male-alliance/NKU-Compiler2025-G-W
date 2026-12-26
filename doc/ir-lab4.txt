@@ -3,6 +3,28 @@ Lab4: SysY optimization, selected exercises -- 2026-12-20
 
 Scope and entry points
 ----------------------
+First reading (2026-12-26, optimizer at 772238b): doc/lab4-reading.md
+follows examples/lab4_basics.sy through the passes, then works through
+the loop example below. The guide and the source comments share examples
+so that a reader can track one change of state at a time. In particular:
+
+* For straight, distinguish the latest value of the slot from a permanent
+  substitution for the result of an earlier load. For choose, compare two
+  executions with the compiler's single walk of the dominator tree.
+* The GDB stop at Replacements::apply observes loads 7 and 10 mapped to
+  PHI result 11 in choose. After a lowering change, read the load names
+  from -O0 and match the PHI by predecessor labels in -O1; the numbering
+  and printed order of PHI inputs are incidental.
+* In the exercise with flag = 1, promotion creates a PHI that the second
+  reachability pass removes. With if (1), the first pass already removes
+  the edge. The final IR alone cannot distinguish the two explanations.
+  Keep exercises on copies to preserve the original GDB example.
+
+Teaching background: Xie, Nelson and Ko on tracing with explicit state
+tables (https://faculty.washington.edu/ajko/papers/Xie2018TracingStrategies.pdf);
+Hassan and Zilles on input choices that expose different paths
+(https://zilles.cs.illinois.edu/papers/hassan_tracing_to_explain_sigcse23.pdf).
+
 Base tree: a703594. The current assignment is "代码优化", slides 2 and
 3 of the course deck. These are the selected items, not a grade report:
 

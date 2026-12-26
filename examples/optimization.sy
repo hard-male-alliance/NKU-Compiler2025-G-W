@@ -1,7 +1,10 @@
-// 输入两个整数：上界和数组下标。试试 9 1，再试试 0 100000000。
-// 观察 -O0 与 -O1 的中间代码时，以函数名找位置，寄存器编号会随优化改变。
+// Lab4 第二遍。先读过 lab4_basics.sy 的两条分支，再看循环每次从哪条路回来。
+// 输入两个整数：上界和数组下标。正上界时下标可取 0、1、2，对应 values 里的 3、5、7。
+// 试试 9 1，再试试 0 100000000。后者让循环体执行零次，这时很大的下标也只参与地址计算。
+// 用函数名定位 -O0 与 -O1 的输出。doc/lab4-reading.md 里有每轮的数值和实际跳转路线。
 
 // ① 公共子表达式：第一次的乘积在两个分支中都可用。
+// 数乘号能数到三处。调用一次只走一边，原本算两次；改写后只算分支前的那一次。
 // 取 left = 3、right = 5，第一行应为 15 + 15 = 30。
 int sharedProduct(int left, int right) {
     int product = left * right;
@@ -10,7 +13,8 @@ int sharedProduct(int left, int right) {
 }
 
 // ② 归纳变量强度削弱：下标每次增加 2，算式的值每次增加 7 * 2 = 14。
-// 上界为 9 时，依次累加 22、36、50，第二行应为 108。
+// 上界为 9 时，依次累加 22、36、50，第二行应为 108。试着再算一次更新：
+// 此时 index 变成 9，递推的 position 变成 64。下一次先判断 9 < 9，直接返回已有的和。
 int progression(int limit) {
     int sum = 0;
     for (int index = 3; index < limit; index = index + 2) {
@@ -20,6 +24,7 @@ int progression(int limit) {
     return sum;
 }
 
+// 下面两个循环都会调它。把函数调用展开想：它也读取数组，所以也会受数组写入影响。
 int twiceAt(int values[], int position) {
     return 2 * values[position];
 }
@@ -27,6 +32,7 @@ int twiceAt(int values[], int position) {
 // ③ 循环不变量外提：values 只读，saved 是独立数组，循环中只有一处写它。
 // 当输入为 9 1 时，每轮加 5 + 10，最后还要加上 saved[0] 的 10。
 // 当 limit 为零时，初值 0 应当保留；position 虽然很大，也用不到那个元素。
+// 在优化后的 IR 里找调用 twiceAt 的块。跟着 br 走两遍：第一次可能经过，回边会绕过它。
 int stableMemory(int values[], int position, int limit) {
     int saved[1] = {0};
     int sum = 0;
@@ -40,6 +46,7 @@ int stableMemory(int values[], int position, int limit) {
 
 // ④ 对照：两个形参可以指向同一数组，这时本轮写入就是下一轮读取的内容。
 // main 传入同一个数组两次。limit 为 9 时读到 3、0、1、…、7，总和再乘 3 得 93。
+// 如果把第一轮的读数 3 用满九轮，算出来就会是 9 * (3 + 6) = 81。两者为什么差了 12？
 int changingMemory(int source[], int target[], int limit) {
     int sum = 0;
     for (int round = 0; round < limit; round = round + 1) {

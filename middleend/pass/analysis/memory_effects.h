@@ -10,19 +10,25 @@
 
 namespace ME::Analysis
 {
-    // “地址没变”和“地址里的数没变”是两个问题。例如：
-    //     while (...) { sum += source[0]; target[0] = next; }
-    // 即使 source、target 的名字不同，调用者也可能给二者传同一个数组。
-    // 两种写法指向同一片内存，称为别名（alias）。这份分析负责回答第二个问题。
+    // “地址没变”和“地址里的数没变”是两个问题。看 examples/optimization.sy 的 changingMemory：
+    //     sum = sum + source[0] + twiceAt(source, 0);
+    //     target[0] = round;
+    // main 把同一个数组传了两次，source[0] 和 target[0] 就是同一个格子的两个名字，
+    // 称为别名（alias）。第一轮读 3、写 0，第二轮再读就是 0。看写入会影响谁，得看地址。
+    //
+    // 先读 .cpp 末尾的 findMovableOperations，看循环里的读和写怎样互相影响。
+    // 再读构造函数，看它怎样把一条 call 也算作读写。结果交给 LoopMotion::earliestPlacement：
+    // 这里查“内容可能被改写吗”，那边查“地址、实参和待写的值每轮相同吗，何时能执行”。
     class MemoryEffects
     {
       public:
-        // 读写相容后，还要区分两种情况：有的指令在任意路径上都能提前求值，
-        // 有的必须等到确认原程序会执行它。例如 count 为 0 时不能尝试读 source[index]。
+        // 表里只有通过读写检查的候选。设输入已经备好，能否在原本会跳过它的路径上执行？
+        // 这种提前求值叫推测执行（speculative execution）。例如循环次数为 0 时，
+        // 已知有效的局部数组元素仍可读；调用者传来的下标可能越界，按这个下标读就需要原执行条件。
         enum class Execution
         {
-            AnyPath,
-            OriginalPath
+            AnyPath,      // 操作本身可以推测执行。
+            OriginalPath  // 还要证明：走到新位置时，原程序也一定会做这件事。
         };
         using MovableOperations = std::unordered_map<Instruction*, Execution>;
 
@@ -30,15 +36,19 @@ namespace ME::Analysis
         MovableOperations findMovableOperations(const NaturalLoop& loop) const;
 
       private:
-        // 一个地址由“哪个对象”和“该对象的第几个元素”组成。
-        // 四种来源依次是：来源未知、当前栈帧的局部对象、全局对象、第几个形参。
-        // 形参用位置标识，跨函数时才能把“读第 2 个参数”换成“读这次传入的数组”。
+        // 用“对象 + 从 0 开始的元素偏移”描述位置。variant 表示四选一，依次是：
+        // 来源未知、这次函数调用创建的局部对象、全局对象、形参编号。optional 另记下标是否已知。
+        // 例：saved[0] → (分配 saved 的 alloca, 0)；values[position] → (形参 0, ?)。
+        // 后者仍知道从哪个形参取地址；若连来源都未知，就要考虑它与任意对象重叠。
         using Object = std::variant<std::monostate, const AllocaInst*, const GlobalOperand*, size_t>;
         struct Location
         {
             Object                 object;
             std::optional<int64_t> element;  // 位置未知时，可能访问该对象的任意元素。
         };
+        // 一条指令一份记录。load 读一个位置，store 写一个位置，call 可能读写多个位置。
+        // 读写数组、与外界交互、能否推测执行是三个问题。例：getint() 会消耗一次输入，
+        // 而只做 36 / divisor 的函数读写表也为空，却可能因 divisor 为零而无法提前执行。
         struct Access
         {
             std::vector<Location> reads;

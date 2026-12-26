@@ -5,6 +5,11 @@
 
 namespace ME::Analysis
 {
+    // 读 examples/optimization.sy 时，可以把本文件当作三个问题来查：
+    //   ① load 从哪一格读？AddressBook 沿着地址的计算过程找回原数组和下标。
+    //   ② call 也算读吗？FunctionSummary 记录被调函数的行为，atCall 把读写的形参换成本次的实参。
+    //   ③ 哪些写可能改变这个读数？findMovableOperations 用 AccessCounts 统计整个循环。
+    // 本文件只分析，真正改动指令的位置见 ../loop_invariant_code_motion.cpp 的 LoopMotion::run。
     namespace
     {
         // SysY 的 int 和 float 数组都按 4 字节元素展开。维度为空表示一个标量。
@@ -15,8 +20,9 @@ namespace ME::Analysis
             return count;
         }
 
-        // 只把无环、仅做普通计算的叶函数当作随时可调用的函数。
-        // 例如 square(value) 很安全，36 / divisor 则需要保留原来的执行条件。
+        // 只把无环、仅做普通计算的叶函数（leaf function，即没有其他调用）当作随时可调用的函数。
+        // 例如 return value * value; 只做乘法；36 / divisor 则可能除以零。这里检查每一条指令，
+        // 连同整数取余、浮点转整数等有输入范围要求的操作一起筛出。分支本身只决定走哪条路。
         bool ordinaryCalculation(const Instruction* instruction)
         {
             switch (instruction->opcode)
@@ -37,6 +43,9 @@ namespace ME::Analysis
     // 都要从它自己的形参开始建立地址表。全局对象则在整个模块中共用同一个名字。
     class MemoryEffects::AddressBook
     {
+        // 两张表分别回答“这个地址指向哪儿”和“这个整数一定是多少”。
+        // 用 C 写成 i = 1 * 3; p = &a[i]; 前一句给 offsets[i] 填 3，后一句给 locations[p] 填 (a, 3)。
+        // 这里用 i、p 代指中间代码里的寄存器；编译器只记能推算出的事实，无须运行程序。
         std::unordered_map<Operand*, Location> locations;
         std::unordered_map<Operand*, int>      offsets;
 
@@ -51,6 +60,8 @@ namespace ME::Analysis
       public:
         explicit AddressBook(const Function& function)
         {
+            // 位置从 0 开始，所有形参都占位。例如 f(int n, int a[]) 的 a 对应 (形参 1, 0)。
+            // 这个 0 相对传进来的起始地址；若传进一行，函数内的 a[0] 就是那一行的开头。
             const std::vector<std::pair<DataType, Operand*>>& parameters = function.funcDef->argRegs;
             for (size_t position = 0; position < parameters.size(); ++position)
                 if (parameters[position].first == DataType::PTR)
@@ -62,7 +73,7 @@ namespace ME::Analysis
             if (address->getType() == OperandType::GLOBAL) return {static_cast<GlobalOperand*>(address), 0};
             const std::unordered_map<Operand*, Location>::const_iterator found = locations.find(address);
             if (found != locations.end()) return found->second;
-            return {};
+            return {};  // 连所属对象也未知，稍后 overlapping 会把所有读或写都算入。
         }
 
         void record(const AllocaInst& allocation) { locations.emplace(allocation.res, Location{&allocation, 0}); }
@@ -86,6 +97,8 @@ namespace ME::Analysis
             if (calculation.dims.empty() && calculation.idxs.size() == 1 &&
                 (calculation.dt == DataType::I32 || calculation.dt == DataType::F32))
                 displacement = fixedOffset(calculation.idxs.front());
+            // optional 用作条件时问的是“有确定的数吗”。下标恰好为 0 也算确定；
+            // reset() 才表示未知。例：values + position 从 (形参 0, 0) 变为 (形参 0, ?)。
             if (location.element && displacement)
                 *location.element += *displacement;
             else
@@ -95,6 +108,7 @@ namespace ME::Analysis
 
         Location cell(Operand* address, DataType type) const
         {
+            // 上面的偏移以一个 int 或 float 为单位。其他类型的读写可能跨格，只沿用所属对象。
             Location location = lookup(address);
             if (type != DataType::I32 && type != DataType::F32) location.element.reset();
             return location;
@@ -116,7 +130,8 @@ namespace ME::Analysis
                 access.reads.push_back({lookup(call.args[1].second).object, std::nullopt});
             else if (name == "llvm.memset.p0.i64" || name == "llvm.memmove.p0.p0.i64")
             {
-                // 整块清零和拷贝会影响多个元素。最后一个参数表示是否是易变访问。
+                // 整块填充和拷贝会影响多个元素。最后一个参数表示是否是易变访问（volatile），
+                // 即使结果一样，易变访问本身的执行也是外界可观察的动作。
                 access.interactsWithEnvironment = call.args.back().second != getImmeI32Operand(0);
                 access.writes.push_back({lookup(call.args[0].second).object, std::nullopt});
                 if (name == "llvm.memmove.p0.p0.i64")
@@ -134,16 +149,21 @@ namespace ME::Analysis
 
     // 函数摘要（function summary）只记录调用者能观察到什么。
     // 函数内部即使写了自己的临时数组，返回后调用者也看不到那块私有栈空间。
-    // 对每个对象记录一次“从未见过 → 只访问一个确定位置 → 可能访问多个位置”的变化。
-    // 例如循环体调用 first(table) 只读 table[0]，写 table[1] 仍能把 first 移出循环。
+    // 例如 first(table) 只读 table[0]，那么循环中写 table[1] 和这次调用就可以分开考虑。
     struct MemoryEffects::FunctionSummary
     {
+        // 一处调用（call site）连接两种视角。若 f 调 g 两次，分别传 a 和 b，g 的 callers 有两项：
+        // caller 都指向 f 的摘要，effects 分别指向 f 里两条 call 的记录，arguments 保存各自的实参位置。
+        // 这样 g 多发现一处读时，既能补全两条 call 各自的记录，也能把影响沿调用关系传回 f。
         struct CallSite
         {
             FunctionSummary*      caller;
             Access*               effects;
             std::vector<Location> arguments;
         };
+        // 每个对象在一张表里只占一项。以读表为例，依次读 a[2]、a[2]、a[5]、a[2]：
+        //   查不到 a → 2 → 2 → ? → ?。问号表示“可能读任意格”，已包含再读 2 的情况。
+        // 若第一次就读 a[i]（i 未知），直接从查不到 a 变成 ?。写表独立做同一套合并。
         using Footprint = std::unordered_map<Object, std::optional<int64_t>>;
         std::vector<CallSite> callers;
         Footprint             reads;
@@ -154,6 +174,8 @@ namespace ME::Analysis
 
         static bool includeLocation(Footprint& footprint, const Location& location)
         {
+            // 返回值回答“这次有没有新消息”。私有数组仍在本函数 accesses 里参与循环分析；
+            // 这里只过滤要传给调用者的信息。try_emplace 的 second 告诉我们是否刚新建了表项。
             if (std::holds_alternative<const AllocaInst*>(location.object)) return false;
             const std::pair<Footprint::iterator, bool> insertion =
                 footprint.try_emplace(location.object, location.element);
@@ -166,6 +188,7 @@ namespace ME::Analysis
 
         bool include(const Access& access)
         {
+            // 即使已经发现一处变化，仍要合并后面的每个位置。|= 会执行右侧的更新，再汇总布尔值。
             bool changed = access.interactsWithEnvironment && !interactsWithEnvironment;
             interactsWithEnvironment |= access.interactsWithEnvironment;
             for (const Location& location : access.reads) changed |= includeLocation(reads, location);
@@ -175,8 +198,9 @@ namespace ME::Analysis
 
         Access atCall(const CallSite& call) const
         {
-            // 若 readFirst(source) 只读第 0 个形参，那么 readFirst(table) 就只读 table。
-            // 全局变量在两边指的是同一对象，不需要通过实参翻译。
+            // twiceAt(values, position) 读 (形参 0, ?)，因为函数体内 position 要到运行时才知道。
+            // 在 changingMemory 里，twiceAt(source, 0) 因而记作读 source[?]。这里替换的是地址，
+            // 并未把常数 0 代回函数体重新分析。全局变量则在两边都代表同一个对象。
             Access access;
             access.interactsWithEnvironment = interactsWithEnvironment;
             access.safeToSpeculate          = safeToSpeculate;
@@ -189,8 +213,10 @@ namespace ME::Analysis
         {
             const size_t* parameter = std::get_if<size_t>(&reference.first);
             if (!parameter) return {reference.first, reference.second};
-            // 传给函数的也可能是子数组。假如该行从第 6 格开始，函数访问行内
-            // 第 2 格，调用者看到的就是第 8 格。任意一项未知，就保留整个对象。
+            // 传给函数的也可能是子数组。看 tests/lab4_test.py 的 two dimensional alias：
+            // secondRow 把三列矩阵的 table[1] 传给 first，后者读 row[0]。偏移相加为 1 * 3 + 0 = 3，
+            // 所以写 table[0][0]（偏移 0）和这次读无关，写 table[1][0] 就会改变读数。
+            // 任意一项未知，就保留整个对象。
             Location actual = call.arguments.at(*parameter);
             if (actual.element && reference.second)
                 *actual.element += *reference.second;
@@ -217,12 +243,17 @@ namespace ME::Analysis
             const ControlFlowGraph& graph = *analysisManager.get<ControlFlowGraph>(*function);
             // 循环可能永远执行下去。即使没有读写内存，也要在原来确定会调用它的路径上才允许提前计算。
             summary.safeToSpeculate = !graph.hasReachableCycle;
+            // 从后往前读后序表，即逆后序（reverse postorder）。沿途先看定义再看它支配的普通使用点。
+            // alloca、加减乘、getelementptr 准备地址信息；load、store、call 才在 accesses 中记读写。
+            // 例如 p = &a[i] 只算出位置，直到 x = *p 才需要知道位置里存的数。
             for (std::vector<size_t>::const_reverse_iterator position = graph.postorder.rbegin();
                 position != graph.postorder.rend();
                 ++position)
             {
                 for (Instruction* instruction : function->blocks.at(*position)->insts)
                 {
+                    // 只读与能推测执行是两件事：twiceAt 的 load 使整个函数需要保留执行条件，
+                    // 即使没有人改写 values，也要等到确定会进入循环体，才可以提前做这次调用。
                     if (!ordinaryCalculation(instruction)) summary.safeToSpeculate = false;
                     if (instruction->opcode == Operator::ALLOCA)
                         addresses.record(*static_cast<AllocaInst*>(instruction));
@@ -239,6 +270,8 @@ namespace ME::Analysis
                         access.reads.push_back(cell);
                         // 只有确定对象存在、下标也落在界内，才允许在本来跳过读取的路径求值。
                         // 形参数组长度由调用者掌握，采用循环入口的实际条件保护读取。
+                        // length 默认 0 表示能证明有效的范围为空。这里判断的是这条 load；
+                        // 外层 summary.safeToSpeculate 判断的是能否提前调用整个函数。
                         size_t length = 0;
                         if (std::holds_alternative<const AllocaInst*>(cell.object))
                         {
@@ -270,6 +303,8 @@ namespace ME::Analysis
                             summary.include(access);
                             continue;
                         }
+                        // 用户函数可能还没扫描完，甚至会调用自己。先在被调函数上登记“谁在等结果”。
+                        // 普通整数实参也留一个空位，以便 actualLocation 按原形参编号直接查找地址。
                         FunctionSummary::CallSite site{&summary, &access, {}};
                         for (const std::pair<DataType, Operand*>& argument : call.args)
                             site.arguments.push_back(
@@ -283,8 +318,12 @@ namespace ME::Analysis
         }
 
         // 反向传递影响：若 change 写全局变量，调用它的 wrapper 也可能写同一个变量。
-        // 每个对象只会从尚未发现，变成单一位置，再合并为任意位置。变化时才通知调用者，
-        // 直到没有新事实为止。这叫到达不动点（fixed point），相互递归也适用。
+        // pending 是待传播的工作表（worklist）。读写表中每个对象至多变化两次：新增、扩大到任意格。
+        // 每个函数先入表一次，之后只在摘要变化时入表，直到没有新事实，即到达不动点（fixed point）。
+        // 跟着 tests/lab4_test.py 的 recursive effects 看递归：change(left, right, depth) 直接写 right[0]，
+        // 但递归时传的是 (right, left, depth-1)。第一次翻译把“写形参 1”变成“写形参 0”，
+        // 摘要扩成两者都可能写；再交换一遍仍是这两个。每个函数的 pending 标志表示“已在工作表中”，
+        // 弹出后立刻清掉，自己调用自己时就能再次入表，同时仍能避免一个函数重复排队。
         while (!pending.empty())
         {
             FunctionSummary* callee = pending.back();
@@ -302,8 +341,8 @@ namespace ME::Analysis
         }
     }
 
-    // 每个循环分别统计读取和写入。若有一万个不同的数组元素，逐对比较要近亿次；
-    // 按对象和元素记账后，每条指令只需查自己相关的那几项。
+    // 每个循环分别统计读取和写入。计数单位是分析记录：循环跑 9 轮，一条 store 仍只记 1 次。
+    // 一万个读分别比对一万个写就要一亿次。按对象和元素记账后，每次只查相关的那几项。
     class MemoryEffects::AccessCounts
     {
         struct ObjectCounts
@@ -339,12 +378,14 @@ namespace ME::Analysis
 
         size_t overlapping(const Location& location) const
         {
+            // 查询某一格，返回“这本账里有几条记录可能碰到它”。先按对象找，再在同一对象内按下标找。
             if (std::holds_alternative<std::monostate>(location.object)) return total;
             const std::unordered_map<Object, ObjectCounts>::const_iterator found = byObject.find(location.object);
             const ObjectCounts* same = found == byObject.end() ? nullptr : &found->second;
 
             // 本函数的局部对象彼此独立。形参却可能指向另一个形参，甚至指向某个全局数组。
-            // 先计入这些“其他对象”，同一参数名要留到下面按下标精确统计。
+            // 先计入这些“其他对象”：parameters 包括当前形参，故先减去 same->total，
+            // 再在下面按下标精确加回。两个形参可能分别指向同一数组的不同起点，不能直接比较下标。
             size_t count = unknown;
             if (std::holds_alternative<const GlobalOperand*>(location.object)) count += parameters;
             if (std::holds_alternative<size_t>(location.object))
@@ -353,6 +394,7 @@ namespace ME::Analysis
             if (!location.element) return count + same->total;
 
             // 同一数组的 table[1] 与 table[2] 分开统计；table[index] 可能碰到二者中的任意一个。
+            // 例如写表里只有这三项：查 table[1] 得 1 + 1，查 table[3] 得 1 + 0，查 table[?] 得 3。
             const std::unordered_map<int64_t, size_t>::const_iterator exact = same->byElement.find(*location.element);
             return count + same->anyElement + (exact == same->byElement.end() ? 0 : exact->second);
         }
@@ -360,6 +402,12 @@ namespace ME::Analysis
 
     MemoryEffects::MovableOperations MemoryEffects::findMovableOperations(const NaturalLoop& loop) const
     {
+        // 先看完整个循环再决定。循环末尾一次写，可能恰好改变下一轮开头的读。
+        // 对照 examples/optimization.sy：此时普通局部标量已经提升为寄存器，? 代表下标未知。
+        //   函数             load 直接读   call 经 twiceAt 读   store 写
+        //   stableMemory     values[?]     values[?]            saved[0]   （独立局部数组）
+        //   changingMemory   source[0]     source[?]            target[0]  （可能与 source 重叠）
+        // 只数循环成员块。stableMemory 循环前给 saved[0] 置零、循环后读它，都在表外。
         AccessCounts                                        reads;
         AccessCounts                                        writes;
         std::vector<std::pair<Instruction*, const Access*>> operations;
@@ -382,15 +430,17 @@ namespace ME::Analysis
             if (access.interactsWithEnvironment) continue;
             if (instruction->opcode == Operator::STORE)
             {
-                // 若一个格子在整圈里只有这条写指令访问，那么每次都给它写同一个值，
-                // 等价于首次进入时写一次。计数中的 1 正是这条写指令自己。
+                // 对 saved[0] 查得 0 读、1 写（这条 store 自己），对 target[0] 则是 2 读、1 写。
+                // 独占这一格才入选。还要由 LoopMotion 确认地址和值每轮相同，且首次进入就会写，
+                // 才能把多次写变成一次。若循环执行零轮，连这一次写也要跳过。
                 const Location& destination = access.writes.front();
                 if (reads.overlapping(destination) == 0 && writes.overlapping(destination) == 1)
                     candidates.emplace(instruction, Execution::OriginalPath);
                 continue;
             }
-            // 读操作和只读函数要求它们观察的每个对象在一整圈内都保持稳定。
+            // 读操作和只读函数要求它们观察的每一格在一整圈内都保持稳定。读写同一数组的不同格可以共存。
             // 返回值相同也不能合并输出、计时、改写数组等可被外界观察到的动作。
+            // 对 values[?] 查写表得 0；对 source[0]、source[?] 各查得 1，因此后两次读取都留在循环内。
             if (!access.writes.empty() || !resultOf(instruction)) continue;
             if (std::any_of(access.reads.begin(), access.reads.end(), [&](const Location& location) -> bool {
                     return writes.overlapping(location) != 0;

@@ -12,21 +12,29 @@ namespace ME
 {
     namespace
     {
-        // 以初值 i = 3、更新 i = i + 2 和下标 7 * i + 1 为例：
+        // 对照 examples/optimization.sy 的 progression(9)，把 index 简写作 i。
+        // 每次回到循环头，i 加 2。能否也靠一次加法得到新一轮的 position？
         //
-        //     第几轮       0     1     2     3
-        //     i           3     5     7     9       每轮加 2
-        //     7 * i + 1  22    36    50    64       每轮加 14
+        //     到达循环头     第 1 次   第 2 次   第 3 次   第 4 次
+        //     i                3         5         7         9
+        //     7 * i + 1       22        36        50        64
+        //     累加前的 sum     0        22        58       108
         //
         // “下一轮的值 - 这一轮的值”叫差分（finite difference）。
         // 计算 (7 * (i + 2) + 1) - (7 * i + 1)，含 i 的项和偏移量 1 都抵消，只剩 14。
         // 因此只需在进入循环时算一次 22，之后每次绕回来加 14 即可。
-        // 原来的 i 仍然负责循环判断；这个例子只改下标，循环执行次数也就保持原样。
+        // 第四次判断 9 < 9 为假，虽然递推已算出 64，程序直接返回 108。若上界是 3，
+        // 第一次判断就会返回 0。原来的 i 仍然负责判断，循环体执行次数保持原样。
         //
-        // 读下面的实现时，可以对照这三行中间代码。方括号中的第二项是出发的块：
-        //   循环头：position = phi [22, 入口], [nextPosition, 回边起点]
-        //   循环体：读取 array[position]，原先这里要做一次乘法和一次加法
-        //   回边起点：nextPosition = position + 14，然后跳回循环头
+        // 对着 -llvm -O1 的输出读（块号见 analysis/natural_loop.h）。把寄存器改写成好读的名字：
+        //   Block2 循环头：  position = phi [22, Block1], [nextPosition, Block4]
+        //   Block3 循环体：  nextSum = sum + position
+        //   Block4 回边起点：nextPosition = position + 14，然后跳回 Block2
+        // 方括号表示 [值, 刚走过的前驱块]。φ 按来路选一项，第一次只取 22；
+        // 从 Block4 回来时才取 nextPosition，正好能用刚算出的值。
+        //
+        // 上表是程序运行时的情形。下面的 C++ 在编译时只看指令：即便上界来自输入，
+        // 也能从 φ 和加法认出 i 的步长，再为 position 生成一条适用于任意轮数的递推式。
 
         struct Definition
         {
@@ -35,7 +43,8 @@ namespace ME
             size_t       useCount    = 0;
         };
 
-        // 静态单赋值（static single assignment）中，每个寄存器只有一条定义指令。
+        // 静态单赋值（static single assignment，SSA）中，每个寄存器名只有一处定义。
+        // “静态”指写在中间代码里的位置。同一条 φ 每次执行，选出的值可以不同。
         // 用寄存器编号直接查到这条指令，就能从循环头追到“是谁给下一轮算出了 i”。
         // 一整个函数共用一张表；内层循环生成的指令也要登记，外层才能继续分析它。
         class FunctionValues
@@ -72,6 +81,9 @@ namespace ME
 
             void record(Block* block, Instruction* instruction)
             {
+                // 例：t = 7 * i。给 t 填定义位置，给 i 增加一次使用。useCount 数的是输入
+                // 出现几次，和循环跑几轮无关。先扫到 φ 时也能先给后面才定义的输入计数，
+                // 因为一开始就按函数的最大寄存器号开好了表，填定义时会保留已有计数。
                 Operand* result = resultOf(instruction);
                 if (result)
                 {
@@ -91,13 +103,16 @@ namespace ME
                 });
             }
 
-            // 只为递推式生成普通的 32 位整数加、减、乘。它们没有副作用，即使循环一次
-            // 也不执行，提前算出初值和差分也安全。浮点数逐次舍入，不能照搬这个等式。
+            // calculate 返回一个“表示计算结果的操作数”。两个常量在编译时就能算：
+            // 7 * 3 得到立即数 21。若列数来自输入，7 * 列数可能需要一条新指令，
+            // 返回的就是将来装结果的寄存器名。调用者可继续把两种结果送入下一次计算。
+            // 只生成普通的 32 位整数加、减、乘。即使循环执行零次，提前算出初值和差分
+            // 也没有可见副作用。这些等式取低 32 位后仍成立；浮点数逐次舍入，结论会变。
             Operand* calculate(Block* block, Operator operation, Operand* left, Operand* right)
             {
                 if (left->getType() == OperandType::IMMEI32 && right->getType() == OperandType::IMMEI32)
                 {
-                    // 两个常量直接算出结果，遵循目标机的整数回绕规则。
+                    // 和 IR 的普通 i32 运算使用同一套回绕规则，见 instruction_operands.cpp。
                     const int first  = static_cast<ImmeI32Operand*>(left)->value;
                     const int second = static_cast<ImmeI32Operand*>(right)->value;
                     return getImmeI32Operand(calculateInteger(operation, first, second));
@@ -126,7 +141,9 @@ namespace ME
             }
         };
 
-        // 一条更新路径的步长可以由多项组成。例如 i = i - 2 + stride 的步长是 -2 + stride。
+        // 从小到大读三层记录：一次加减（Adjustment）→ 一条更新路径（UpdatePath）
+        // → 一条回边上所有可能的更新（Update）。步长就是沿这条路径 i 一共改变了多少。
+        // 例如 i = i - 2 + stride 含两项：减 2、加 stride，步长是 -2 + stride。
         struct Adjustment
         {
             Operand* amount;
@@ -139,8 +156,13 @@ namespace ME
             std::vector<Adjustment> adjustments{};
         };
 
-        // continue 可以产生多条回边（back edge），每条回边各有一个更新。
-        // 若 if/else 在回到循环头前已经汇合，同一条回边还会包含多种更新路径。
+        // 同样是走 A 加 2、走 B 加 1，看清最后的箭头，才能为新变量选对步长：
+        //   A → H，B → H：两条回边（back edge），各有一个 Update，各有一条路径。
+        //                  例如 while 里 A 以 continue 结束，B 走到循环体末尾。
+        //   A → J，B → J，J → H：一条回边，一个 Update。若 J 用 φ 选出更新值，
+        //                  join 就是 J，paths 保留两条路径，label 分别指向 A、B。
+        // H 表示循环头。tests/lab4_test.py 的 "two backedges" 和 "merged steps"
+        // 分别演示这两种图形，具体系数和步长见各自的源程序。
         struct Update
         {
             Block*                  join = nullptr;
@@ -150,6 +172,9 @@ namespace ME
         // 每个对象记录一条递推关系（recurrence）。链首来自循环头的合流指令（Phi），
         // 后面的表达式由前一项算出：例如 i → 7 * i → 7 * i + 1。多条链可以共享前缀。
         // 若每轮只有一种更新，变量就像等差数列一样变化；多种更新时，各路径分别计算差分。
+        //
+        // previous 沿着“这条算式用了谁”往回指，指向同一轮的上一项。比如 position 用了
+        // t = 7 * i，所以 position.previous 指向 t。真正联系前后两轮的是循环头的 φ。
         struct Progression
         {
             Operand*              result;
@@ -190,8 +215,11 @@ namespace ME
                 ordered.push_back(&stored);
             }
 
-            // 常量和参数可直接用。其他值要么能随着递推式一起搬到循环前面，要么它的
-            // 定义块严格支配循环头，即每次进入循环之前都要经过它。
+            // 这里的“固定”指本次进入循环后各轮都一样，值可以在运行时才知道。
+            // 例如外层 row、内层 column，计算 2 * column + row 时，row 对内层就是固定值。
+            // 立即数直接可用；参数也直接可用（参数的定义在函数签名里，所以 block 为空）。
+            // 其他值要么在可提前算的表中，要么定义块严格支配循环头，即进循环前必经它。
+            // 还要排除头本身：头支配自己，但它的 φ 每轮都可能传来一个新值。
             bool availableBeforeLoop(Operand* value) const
             {
                 if (value->getType() != OperandType::REG || movableInputs.count(value)) return true;
@@ -199,9 +227,10 @@ namespace ME
                 return !block || (block != loop.header && dominance.dominates(block->blockId, loop.header->blockId));
             }
 
-            // 把 index * (scale + 1) 中的 scale + 1 也视为固定系数。先只做记号：
-            // 能提前算和实际需要提前算是两件事。限制在 32 位加减乘，因此不会把除零、
-            // 越界访问或函数调用提前到原来完全不执行循环体的路径上。
+            // 设 scale 是参数，t = scale + 1，p = index * t。两条都放进 calculations
+            // 等待识别递推式；只有 t 的两个输入都固定，所以 movableInputs 里只记 t。
+            // 先记为 Candidate（能提前算），到 prepareInputs 才判定 Required（确实要搬）。
+            // 限制在 32 位加减乘，因此不会把除零、越界访问或函数调用提前到跳过循环体的路径上。
             void collectCalculations()
             {
                 for (Block* block : loop.members)
@@ -258,7 +287,9 @@ namespace ME
                     requireInput(calculation->lhs);
                     requireInput(calculation->rhs);
                 }
-                // 转交指令的所有权，而不是删除原件再复制；原来的步长更新也能共享结果。
+                // 按原来的依赖顺序搬指令，原来的步长更新也能共享结果。remove_if 把留下的
+                // 指针排到容器前端，erase 缩短容器。搬走的指令已归 beforeLoop 所有，
+                // 这里要移除的是旧位置上的指针，若调用 eraseInstructionsIf 就会销毁指令本身。
                 for (Block* block : loop.members)
                 {
                     std::deque<Instruction*>&          instructions = block->insts;
@@ -288,6 +319,9 @@ namespace ME
                     ArithmeticInst* arithmetic = static_cast<ArithmeticInst*>(instruction);
                     value                      = arithmetic->lhs;
                     Operand* amount            = arithmetic->rhs;
+                    // 2 + i 与 i + 2 的拆法相同：把要继续追踪的 i 留在 value，固定项放在 amount。
+                    // 对 i - 2 则保留减号。倒着拆 i - 2 + stride 会先记 +stride、再记 -2；
+                    // 两项都独立于 i，稍后从 0 开始加减，仍能得到本路径的总步长。
                     if (instruction->opcode == Operator::ADD && availableBeforeLoop(value)) std::swap(value, amount);
                     if (!availableBeforeLoop(amount)) return false;
                     path.adjustments.push_back({amount, instruction->opcode == Operator::SUB});
@@ -297,6 +331,11 @@ namespace ME
                 return true;
             }
 
+            // 一条 φ 的结果是不是基本归纳变量，关键看它从各条回边拿到了什么：
+            //   i   = phi [3, Block1], [nextI, Block4]：nextI = i + 2，拆到 i，收下步长 +2。
+            //   sum = phi [0, Block1], [nextSum, Block4]：nextSum = sum + position，
+            //         position 每轮都在变。sum 虽然也在累加，这里只登记步长固定的 i。
+            // 每条回边的每种路径都要能拆回同一个原值。全部成功才 append，避免只维护部分路径。
             void inspectMerge(PhiInst* merge)
             {
                 if (merge->dt != DataType::I32) return;
@@ -327,21 +366,24 @@ namespace ME
             }
 
             // 第二步：从已知数列往下找仿射表达式（affine expression），即 a * i + b。
-            // 可变的一侧必须是已登记的数列，另一侧在循环外就有值。乘法两侧都在变
-            // （例如 i * i）时不能把乘积当作等差数列。
+            // a、b 在循环中固定。每次对已知数列加、减、乘一个固定值，仍有这种形式，
+            // 所以沿着指令就能识别整条链。i * i 两边都在变：i 加 1 时平方增加 2*i + 1，
+            // 差分本身还含 i，这条链就到此为止。
             void inspectArithmetic(ArithmeticInst* calculation)
             {
                 if (values.lookup(calculation->res).useCount == 0) return;
                 Operand* varying = calculation->lhs;
                 Operand* fixed   = calculation->rhs;
+                // 这里交换的是两个局部变量，便于查表。原指令左右顺序仍保存在 calculation 中；
+                // 对 10 - i，稍后算初值和差分都要知道 i 原本在右边。
                 if (!progressions.count(varying)) std::swap(varying, fixed);
                 if (!progressions.count(varying) || !availableBeforeLoop(fixed)) return;
 
                 Progression& previous = progressions.at(varying);
                 Progression  derived{calculation->res, &previous, calculation};
                 derived.selected = calculation->opcode == Operator::MUL;
-                // i * 0 始终为 0，i * 1 直接读 i。另建合流指令只会让 0 自我引用，
-                // 或让第二份 i 与原变量并排递增。先记下替换，所有循环分析完再统一改读者。
+                // i * 0 始终为 0，i * 1 直接读 i。若另建 φ，前者从 0 开始每轮加 0，
+                // 后者会让第二份 i 与原变量并排递增。先记下替换，所有循环分析完再统一改读者。
                 if (derived.selected && fixed == getImmeI32Operand(0))
                 {
                     if (values.lookup(varying).useCount == 1) previous.selected = false;
@@ -355,8 +397,9 @@ namespace ME
                     append(std::move(derived));
                     return;
                 }
-                // 7 * i 只被 +1 使用时，直接维护 7 * i + 1 一个结果就够了。
-                // 若另有读者仍需 7 * i，则保留它的递推式，让读者们共享。
+                // 处理 t = 7 * i 时先选中 t；再看到 position = t + 1，若 t 只用在这里，
+                // 就把“每轮更新”移交给 position，只维护一个结果。若别处也用 t，保留 t
+                // 的递推式，让读者们共享，原来的 +1 直接读它。纯加法链本身不会触发这次优化。
                 if (previous.selected && values.lookup(varying).useCount == 1)
                 {
                     previous.selected = false;
@@ -365,7 +408,9 @@ namespace ME
                 append(std::move(derived));
             }
 
-            // 入口边上原样计算表达式，只把 i 换成这条边对应的初值。
+            // 入口边上原样计算表达式。链首从 φ 按入口标签取出 i 的初值；每个派生项
+            // 只把上一步的寄存器换成该步刚算好的初值。沿 i → t → position 依次得到
+            // 3 → 7 * 3 = 21 → 21 + 1 = 22。若另一入口 i = 5，这条边就带来 36。
             Operand* initialValue(const Progression& term, Block* entry)
             {
                 if (!term.previous) return term.merge->incomingVals.at(getLabelOperand(entry->blockId));
@@ -378,6 +423,8 @@ namespace ME
 
             // 回边上需要的是差分。把上一项的差分记为 d，把固定操作数记为 c：
             //   x + c、c + x、x - c  的差分都是 d；c - x 为 -d；x * c 为 d * c。
+            // 例如 i 从 7 减到 5，d = -2；7 * i 从 49 减到 35，变化 -14；10 - i
+            // 却从 3 增到 5，变化 +2。这就解释了下面为何要问变化的量是否在减号右边。
             // 每种更新路径各有一个 d。各候选差分只依赖循环外的值，因此连 d * c 也放到循环前。
             Operand* difference(const Progression& term, size_t pathIndex)
             {
@@ -400,9 +447,14 @@ namespace ME
                 return change;
             }
 
-            // 若 if/else 分别让 i 增加 2 和 1，则 7 * i 相应地增加 14 和 7。
-            // 在原来的合流点，用同样的前驱标签选差分，便能沿用程序本身的分支判断。
-            // 只有一条路径，或者各条路径的差分都相同，就直接用这个值。
+            // 回到 Update 旁的例子。若 A、B 各自跳回头，就在各自的块里分别加 14、加 7。
+            // 若两条路径先在 J 汇合，共用一条回边，就在 J 排两张选择表（用伪代码写）：
+            //   nextI = phi [i + 2, A], [i + 1, B]    原程序已有的选择
+            //   delta = phi [14,    A], [7,     B]    新增：7 * i 的差分
+            // 两条 φ 根据同一个前驱标签选值：从 A 来就选 i + 2 和 14，无需再算一次分支条件。
+            // 只有一条路径，或所有差分都指向同一操作数，就直接用它，连第二张表也省下。
+            // 操作数工厂复用同值立即数和同号寄存器，所以这里可以比较指针。两个不同寄存器
+            // 在某次运行中恰好装着同一个数，仍然按各自的路径选择。
             Operand* selectDifference(const Progression& term)
             {
                 Operand* first = term.differences.front();
@@ -423,10 +475,22 @@ namespace ME
             {
                 // 第三步：倒着标记依赖。若最终只维护 7 * i + 1，仍要用到 7 * i 和 i
                 // 的初值与差分，但只需为最终结果创建一条合流指令。
+                // 对照 progression，按 ordered 的次序列出逆向标记后的状态和后续正向计算的结果：
+                //
+                //   原结果    算式                selected   needed    初值 edgeValue   差分 differences
+                //   %reg_18   i                       否       是             3                 [2]
+                //   %reg_10   t = 7 * i               否       是            21                [14]
+                //   %reg_11   position = t + 1        是       是            22                [14]
+                //   %reg_16   nextI = i + 2           否       否             —                  —
+                //
+                // 编号取自本趟优化开始时的指令（最终输出中 %reg_10 会被删掉）。i 已经有 φ。
+                // nextI 的加法仍在给 i 提供更新，计算 position 的初值和差分只需从中提取步长 2。
+                // 从后往前处理保证轮到 t 之前，position 已经通知它“我用得上你”。
                 for (std::vector<Progression*>::reverse_iterator position = ordered.rbegin();
                     position != ordered.rend();
                     ++position)
                 {
+                    // ordered 存的是指针。*position 取出表中指针，再解引用一次就拿到对应的记录。
                     Progression& term = **position;
                     if (term.selected)
                     {
@@ -436,8 +500,8 @@ namespace ME
                     if (term.needed && term.previous) term.previous->needed = true;
                 }
                 prepareInputs();
-                // 首次到达循环头时要选初值。入口不止一个时，每条边可能带着不同的 i，
-                // 所以按边分别求值，再让合流指令根据实际走过的路径选择。
+                // 按入口边各算一遍初值。先算完这条边上的整条链，把结果和前驱标签写入 φ，
+                // 下一条入口边就能复用 edgeValue 字段。这里的循环次数是入口边数，与 limit 无关。
                 for (Block* entry : loop.entries)
                 {
                     for (Progression* term : ordered)
@@ -455,6 +519,9 @@ namespace ME
                     for (Progression* term : ordered)
                     {
                         if (!term->needed) continue;
+                        // latchIndex 选“从哪个块跳回来”，pathIndex 选“汇合前走了哪条路”。
+                        // 整条链共用链首的路径列表，这样 t.differences[k] 和 i.differences[k]
+                        // 必然指同一路。换回边时路径数可能改变，先清空上一条边的差分。
                         term->currentUpdate =
                             term->previous ? term->previous->currentUpdate : &term->updates[latchIndex];
                         term->differences.clear();
@@ -466,9 +533,10 @@ namespace ME
                     }
                 }
 
-                // 新合流指令沿用原结果的寄存器名，使用处（例如数组下标）原封不动。
-                // 循环头支配整个循环，原定义处一定能读到新结果。先删旧定义再插入新定义；
-                // 中间链上失去最后一个读者的指令由后续无用定义删除统一处理。
+                // 先删 position = t + 1，再把同名的 position = phi ... 插到头部。
+                // 循环头支配整个循环，所以原来使用 position 的 sum + position 仍能读到它。
+                // 这一步过后还能看到 t = 7 * i！removeUses 已将 t 的使用次数减到 0，
+                // optimize.cpp 末尾的 RemoveUnusedDefinitionsPass 才会重新计数并删掉乘法。
                 for (Block* block : loop.members)
                 {
                     eraseInstructionsIf(*block, [this](Instruction* instruction) -> bool {
@@ -496,7 +564,9 @@ namespace ME
             {
                 // 逆后序（reverse postorder）保证普通计算的定义在使用之前。先收集可用的
                 // 固定系数和步长；合流处的回边输入可能在后面才出现，需单独查定义表。
+                // progression 中先得到 calculations = [7*i, t+1, sum+position, i+2]。
                 collectCalculations();
+                // 第一步：只检查循环头起始处连续的 φ。这里从 sum 和 i 两条 φ 中认出 i。
                 for (Instruction* instruction : loop.header->insts)
                 {
                     if (instruction->opcode != Operator::PHI) break;
@@ -504,6 +574,8 @@ namespace ME
                 }
                 if (ordered.empty()) return;
 
+                // 第二步：顺着上面的算式找派生项。第三步：只要有一项选中，才生成递推指令。
+                // 乘 0、乘 1 的简化另记在函数的替换表中，即使这里跳过第三步，也会在函数末尾生效。
                 for (ArithmeticInst* calculation : calculations) inspectArithmetic(calculation);
                 if (std::any_of(
                         ordered.begin(), ordered.end(), [](const Progression* term) -> bool { return term->selected; }))
@@ -514,6 +586,9 @@ namespace ME
 
     void InductionVariableStrengthReductionPass::runOnFunction(Function& function)
     {
+        // 每个函数建一张定义表，每个自然循环单独识别数列。从内到外做：内层循环
+        // 生成的初值计算可能恰好位于外层循环中，外层随后还能看到它。这里仅改指令，
+        // 所有跳转保持原样，所以整趟处理都可以共用这份成员列表和支配关系。
         const std::vector<Analysis::NaturalLoop> loops = Analysis::findNaturalLoops(function);
         if (loops.empty()) return;
         const Analysis::DominanceInformation& dominance =
@@ -522,7 +597,9 @@ namespace ME
         for (const Analysis::NaturalLoop& loop : loops)
         {
             // 循环头的直接支配者（immediate dominator）是进循环前最后一个必经块。
-            // 各条入口的初值可以不同，分别在入口前驱求；各条回边的差分在必经块求。
+            // 各条入口的初值可以不同，分别在入口前驱求；每种可能的差分在必经块
+            // beforeLoop 预先算好，循环内只需选值和相加。若有多个入口前驱，beforeLoop
+            // 可能在它们分岔之前。算法需要这个计算位置和至少一条提供初值的入口边。
             const int parent = dominance.getImmediateDominators()[loop.header->blockId];
             if (parent < 0 || loop.entries.empty()) continue;
             LoopReduction(loop, dominance, values, function.getBlock(parent)).run();

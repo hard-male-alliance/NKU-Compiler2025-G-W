@@ -313,13 +313,23 @@ int main(int argc, char** argv)
 
         apply(codeGenerator, *ast, &middleEndModule);
 
-        // Lab 4：先在内存中改写这一个模块，再选择打印 LLVM 中间代码或生成目标汇编。
-        // 查看 middleend/pass/optimize.cpp，可以按实际执行顺序找到每一种优化。
+        /*
+         * Lab 4：中间代码优化。把上面刚生成的指令改写成做同一件事、但少做一些工作的指令。
+         *
+         * 用 examples/lab4_basics.sy 的 straight 跟一次：x = 4; x = x + 3; return x;
+         *   上一行 apply 之后：给 x 留一格内存，写 4，读出来加 3，写回去，再读出来返回。
+         *   下面 optimize 之后（-O1）：直接算 4 + 3，返回加法的结果。两种写法运行时都返回 7。
+         * 编译时处理的是“如何算”的指令；程序运行时才按这些指令去算。试着在两份 .ll 里找 add。
+         *
+         * middleEndModule 是同一个模块（module），内部是函数 → 基本块 → 指令。
+         * optimize 按引用原地修改它。-llvm 把修改后的内容印成可读的文本，-S 把它交给 Lab5。
+         * 从 middleend/pass/optimize.cpp 看各步骤的先后；从 doc/lab4-reading.md 看逐行对照。
+         */
         ME::optimize(middleEndModule, optimizeLevel);
 
         if (step == "-llvm")
         {
-            // 这一部分的打印有完整实现提供，如果你未对 IR 结构有改动，可以直接使用
+            // IRPrinter 按块号输出。读程序时从 Block0 出发，按 br 指定的标签跳转。
             ME::IRPrinter printer;
             printer.visit(middleEndModule, *outStream);
             ret = 0;

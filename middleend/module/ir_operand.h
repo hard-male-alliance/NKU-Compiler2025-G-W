@@ -12,6 +12,12 @@ namespace ME
 {
     class OperandFactory;
 
+    // 一条指令说明“做什么”，操作数（operand）表示指令里提到的一个值、地址或标签。
+    // 编译器里的 Operand* 是指向这份描述的 C++ 指针。比如 getImmeI32Operand(4) 返回的
+    // 指针指向“常数 4”的描述；生成的程序用的是数 4。它和 IR 里表示程序地址的 ptr 分属两层。
+    //
+    // 对着 .ll 认名字：%reg_3 → RegOperand，4 → ImmeI32Operand，%Block3 → LabelOperand。
+    // 寄存器号和块号都可以是 3，要先看 getType()。只有 REG 才能调用 getRegNum() 取编号。
     class Operand
     {
       private:
@@ -112,6 +118,11 @@ namespace ME
         virtual size_t      getRegNum() const override { ERROR("LabelOperand does not have a register"); }
     };
 
+    // 操作数工厂（operand factory）让同类、同编号或同字面值的请求共享对象：
+    // 两次 getRegOperand(3) 得到同一指针。因此同一个函数内可以用 Operand* 作查找表的键。
+    // 跨函数也会取到这个指针，但 straight 的 %reg_3 和 choose 的 %reg_3 各有自己的定义！
+    // 这就是替换表、使用次数表等要按函数建立的原因。工厂保管操作数，块只保管指令；
+    // 划掉一条 load 后，替换表仍能拿它的结果名去更新其他指令。实现见 ir_operand.cpp。
     class OperandFactory
     {
       private:

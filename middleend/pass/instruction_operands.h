@@ -5,9 +5,21 @@
 
 namespace ME
 {
-    // 把一条指令当成一句话来读：result = left + right。
-    // 左边是它定义的结果（definition），右边是它使用的输入（use）。
-    // 还有第三类名字：跳转标签。它回答“下一步去哪儿”，而非“拿哪个数来算”。
+    // 读中间表示（intermediate representation，IR）时，先把指令里出现的名字分成三类：
+    //   resultOf     找它定义（define）的新结果，像一次算术运算等号左边的名字；
+    //   forEachUse   找它使用（use）的每个输入，包括地址和直接写在指令里的常数；
+    //   forEachTarget 找它可能跳到的目标（target）。标签只指路，数值替换时要保留它。
+    //
+    // 取 examples/lab4_basics.sy 中的几行，把 %reg_3 简写作 r3，%Block2 简写作 B2：
+    //   指令（简写）                 定义       使用         跳转目标
+    //   r1 = alloca i32             r1         —            —       r1 是地址
+    //   store 4, r1                 —          4, r1        —       写入该地址
+    //   r2 = load r1                r2         r1           —       r2 是读出的数
+    //   r3 = add r2, 3              r3         r2, 3        —
+    //   br r5, B2, B3               —          r5           B2, B3
+    //   r11 = phi [1,B1], [2,B2]   r11        1, 2         —       B1、B2 说明来路
+    //   ret r11                     —          r11          —
+    // 前四行来自 straight 的 -O0，后三行来自 choose 的 -O1。换函数后，编号也重新解释。
     //
     // 查阅框架提供的指令字段时可对照 middleend/module/ir_instruction.h：
     //   lhs / rhs = left-hand side / right-hand side，二元运算左右两个输入；
@@ -22,8 +34,11 @@ namespace ME
     // 归纳变量的初值、步长和数组的固定偏移都按同一套 32 位加、减、乘规则计算。
     int calculateInteger(Operator operation, int left, int right);
 
-    // 对条件跳转，两个出口都属于控制流图，即使条件只有一个。
-    // 访问函数若接收 Operand*&，还可以原地修改跳转的目的地，例如插入循环前置块时。
+    // Visit 是调用方传来的做法，常见写法是就地定义的小函数（lambda）：
+    //   forEachTarget(inst, [&](Operand* label) { ... });
+    // 对上表那条 br，先拿 B2 执行一次花括号里的代码，再拿 B3 执行一次。
+    // 这叫回调（callback）。[&] 让小函数能直接使用和修改外层局部变量，例如建图时的边表。
+    // 无条件跳转只有一个目标；ret 结束当前函数，在本函数里没有下一块。
     template <typename Visit>
     void forEachTarget(Instruction* instruction, Visit visit)
     {
@@ -34,12 +49,17 @@ namespace ME
         visit(branch->falseTar);
     }
 
-    // 这里统一列出各种指令读取的数据。计数和改名都走同一张清单：
-    // 计数时用 Operand* 观察值；改名时用 Operand*& 操作存放这个值的位置。
-    // 同一个值出现在两个位置，要访问两次，例：square = number * number。
+    // 计数和改名走同一张输入清单，区别是回调要拿到什么。以 r3 = add r2, 3 为例：
+    //   Operand*  input：拿到指针的副本，可查看 r2。给副本赋值只改变副本。
+    //   Operand*& input：拿到原指针的引用，input 此时就是加法指令里的 lhs 这个位置。
+    //                     令 input = getImmeI32Operand(4)，原指令就变为 r3 = add 4, 3。
+    // 这里换的是“这条指令读哪个值”，其他指令仍可使用原来的 r2。要改全函数见 Replacements::apply。
+    // 同一个值出现在两个位置就访问两次，例如 square = number * number。
     template <typename Visit>
     void forEachUse(Instruction* instruction, Visit visit)
     {
+        // opcode 是指令种类。先从它确定具体类，再用 static_cast 读该类才有的字段。
+        // 第一次看 switch，可只跟 LOAD、STORE、末尾的算术指令和 RET，正好走完 straight。
         switch (instruction->opcode)
         {
             case Operator::LOAD: visit(static_cast<LoadInst*>(instruction)->ptr); break;
@@ -74,6 +94,7 @@ namespace ME
             }
             case Operator::BR_COND: visit(static_cast<BrCondInst*>(instruction)->cond); break;
             case Operator::CALL:
+                // 参数按 (类型, 操作数) 存放。call i32 @choose(i32 1) 的这一次 visit 取得 1。
                 for (std::pair<DataType, Operand*>& argument : static_cast<CallInst*>(instruction)->args)
                     visit(argument.second);
                 break;
@@ -85,6 +106,7 @@ namespace ME
             }
             case Operator::GETELEMENTPTR:
             {
+                // &table[i] 同时用到 table 的起始地址和 i。读 table[i] 还得另有一条 load。
                 GEPInst* address = static_cast<GEPInst*>(instruction);
                 visit(address->basePtr);
                 for (Operand*& index : address->idxs) visit(index);
@@ -110,8 +132,12 @@ namespace ME
         }
     }
 
-    // 按原顺序各看一次。output 指向下一个空位，留下的指令依次填进去。
-    // 例如 [保留甲, 删除乙, 保留丙] 先把丙填到乙的位置，再一次截去尾巴。
+    // 调用方的判断函数（predicate）返回 true，表示这条指令的作用已处理完，可以销毁。
+    // output 分隔“已保留的前缀”和“待填的位置”。读指针每步前进，写指针只在保留时前进：
+    //   [甲, 乙, 丙]  读甲，保留甲；读乙，delete 乙，output 留在第 2 格。
+    //   [甲, 丙, 丙]  读丙，把丙的指针填进第 2 格；现在 output 指向第 3 格。
+    //   [甲, 丙]      erase 截去多余的指针。丙对象仍由块持有，在这里共保留一份。
+    // 整块只需顺序读写一趟。外提等“换位置还要用”的指令则由原块交给新块保管。
     // This keeps long blocks linear and gives instruction deletion a single owner.
     template <typename Predicate>
     void eraseInstructionsIf(Block& block, Predicate shouldErase)
@@ -127,8 +153,10 @@ namespace ME
         block.insts.erase(output, block.insts.end());
     }
 
-    // 替换表只属于当前函数，另一个函数的同号寄存器代表另一个值。
-    // 先登记“旧结果改用哪个值”，再统一回填，连先出现、后得到答案的循环回边也能处理。
+    // 替换表只属于当前函数：substitutes[2] 记录“以后读 r2 就改用谁”，空格表示保留原名。
+    // 对照 straight：add(r2, 4) 登记替换关系，resolve(r2) 查到常数 4，apply 把它填进加法。
+    // 这里的 add 是“登记一条记录”，和 IR 中表示加法的 add 是两件事。
+    // 先登记，再统一改写使用处，连先遇到循环头、后得到循环末尾答案的情况也能处理。
     class Replacements
     {
         std::vector<Operand*> substitutes;

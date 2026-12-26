@@ -4,6 +4,15 @@
 #include <iostream>
 #include <map>
 
+// 对照 Lab4 的 .ll 文件查表。例如 “%reg_3 = add i32 %reg_2, 3” 有三个不同的问题：
+//   做什么？   Operator::ADD，操作码（opcode），打印成 add。
+//   算哪种数？ DataType::I32，32 位整数。指针是 PTR，条件常用一位整数 I1。
+//   输入写法？ %reg_2 是寄存器名（REG），直接写出的 3 是整数常量（IMMEI32）。
+// 所以两个输入都表示 i32 的数，却属于不同的 OperandType。做替换时常把前一种换成后一种。
+//
+// X 是一行数据的占位写法。下半段把 X 定义成“生成枚举项”，ir_defs.cpp 则用同一行生成
+// “输出对应的文本”。例如 X(ADD, add, 3) 同时给出 C++ 名、打印名和枚举编号；最后的 3
+// 只用于给操作码编号，与上述加法里的常量 3 恰好相同。
 #define IR_DATATYPE  \
     X(UNK, unk, 0)   \
     X(I32, i32, 1)   \

@@ -17,6 +17,12 @@ namespace ME
    * 根据AST构建这些指令实例。
    * 你可以根据需要自行添加成员变量和函数，辅助你完成实验。
    */
+    // Lab4 反过来读：拿一行 .ll，找到它的指令类，再看优化器会用到哪些字段。
+    //   第一次：看 AllocaInst → StoreInst → LoadInst → ArithmeticInst → RetInst，对照 straight。
+    //   第二次：加上 IcmpInst → BrCondInst → BrUncondInst → PhiInst，对照 choose。
+    // 各类的 toString 把字段排成 .ll 的一行，实现在 ir_instruction.cpp。accept 用来把工作
+    // 交给访问者（visitor），例如打印器。读优化时先看 opcode 和字段，再看
+    // middleend/pass/instruction_operands.h 如何统一访问不同类中的输入。
     class Instruction : public Visitable, public InsVisitable
     {
       public:
@@ -47,6 +53,8 @@ namespace ME
         virtual bool isTerminator() const = 0;
     };
 
+    // straight：%reg_2 = load i32, ptr %reg_1。ptr 指向一格内存，res 是此刻读到的值的名字。
+    // 即使稍后向同一个地址写入了别的数，已经读出的 %reg_2 仍表示原来那个数。
     class LoadInst : public Instruction
     {
       public:
@@ -68,6 +76,8 @@ namespace ME
         virtual bool isTerminator() const override { return false; }
     };
 
+    // store i32 4, ptr %reg_1。构造时参数按“类型、写入的值、目的地址”排列。
+    // 写入会改变之后的读取，指令自身只消费 val 和 ptr 这两个输入。
     class StoreInst : public Instruction
     {
       public:
@@ -89,6 +99,8 @@ namespace ME
         virtual bool isTerminator() const override { return false; }
     };
 
+    // %reg_3 = add i32 %reg_2, 3：opcode 是 ADD，dt 是 I32，
+    // 两个输入 lhs、rhs 分别是 %reg_2、3，结果 res 是 %reg_3。优化往往只替换其中一个输入。
     class ArithmeticInst : public Instruction
     {
       public:
@@ -111,6 +123,8 @@ namespace ME
         virtual bool isTerminator() const override { return false; }
     };
 
+    // choose：%reg_5 = icmp ne i32 %reg_1, 0。cond 是比较方式（这里 ne 即“不等于”），
+    // dt 描述参与比较的两个整数。比较结果只有真、假两种，用一位整数 i1 表示，供 br 使用。
     class IcmpInst : public Instruction
     {
       public:
@@ -157,6 +171,10 @@ namespace ME
         virtual bool isTerminator() const override { return false; }
     };
 
+    // %reg_1 = alloca i32：为一个整数分配栈空间（stack slot），结果 %reg_1 是它的地址。
+    // 与它对照：alloca [3 x i32] 用 dims 记固定形状；alloca i32, i32 %n 用 elementCount
+    // 记元素个数。memory_to_register.cpp 的 findCandidates 从入口块里挑允许的标量类型，
+    // 要求 dims 为空、elementCount 为空。这三个例子里只有 alloca i32 满足分配形式的要求。
     class AllocaInst : public Instruction
     {
       public:
@@ -179,6 +197,8 @@ namespace ME
         virtual bool isTerminator() const override { return false; }
     };
 
+    // br i1 %reg_5, label %Block2, label %Block3：读 cond 的值，真走 trueTar，假走 falseTar。
+    // 和 IcmpInst 的 cond 区分开：比较指令保存“怎样比”，跳转指令拿到的是“比完的结果”。
     class BrCondInst : public Instruction
     {
       public:
@@ -200,6 +220,7 @@ namespace ME
         virtual bool isTerminator() const override { return true; }
     };
 
+    // br label %Block3：直接转去指定块。块号相邻只是打印顺序，连接两个块的是这条跳转。
     class BrUncondInst : public Instruction
     {
       public:
@@ -242,6 +263,9 @@ namespace ME
         virtual bool isTerminator() const override { return false; }
     };
 
+    // %r = call i32 @choose(i32 1)：在调用处，args 是按顺序传入的 (类型, 实际值)。
+    // 到函数定义处，FuncDefInst::argRegs 给收到的值取局部名字。内存分析按对应位置联系二者。
+    // call void @putint(i32 %r) 只打印，没有结果名。看调用能否删除或移动，还要看它做了什么。
     class CallInst : public Instruction
     {
       public:
@@ -272,6 +296,8 @@ namespace ME
         virtual bool isTerminator() const override { return false; }
     };
 
+    // ret i32 %reg_3 把已经存在的数返回给调用者。这里 res 是一个使用处（use），
+    // 所以替换 %reg_3 时也要更新 ret。ret void 的 res 为空。
     class RetInst : public Instruction
     {
       public:
@@ -341,6 +367,10 @@ namespace ME
         virtual bool isTerminator() const override { return false; }
     };
 
+    // 取元素地址（getelementptr，GEP）：例如 %p = getelementptr i32, ptr %base, i32 %i
+    // 从 basePtr 出发，按 dt 指定的元素大小走 %i 个位置，得到 &base[i]。idxType 是下标的类型。
+    // 用相同输入和类型算同一地址，且前一次计算必经时，可以复用它的结果。
+    // 能否共用经它读取的数，还取决于中间有没有人写这格。
     class GEPInst : public Instruction
     {
       public:
@@ -366,6 +396,8 @@ namespace ME
         virtual bool isTerminator() const override { return false; }
     };
 
+    // 下面三类转换都读 src、定义 dest。依次是有符号整数转浮点、浮点转有符号整数、
+    // 零扩展（zero extension，例如把 i1 的真补成 i32 的 1）。结果名在此叫 dest。
     class SI2FPInst : public Instruction
     {
       public:
@@ -424,6 +456,11 @@ namespace ME
         virtual bool isTerminator() const override { return false; }
     };
 
+    // 合流指令（φ，phi）：刚从哪个块跳过来，就取哪一项。对照 choose 的 Block3：
+    //   %reg_11 = phi i32 [ 1, %Block1 ], [ 2, %Block2 ]
+    // IR 格式为 [值, 前驱标签]；为了按来路查值，incomingVals 反过来存成“前驱标签 → 值”。
+    // 因此读打印结果时认准标签，方括号的排列顺序可以变化。每次到达只取一项，沿回边进入
+    // 循环头也是如此。同一块开头的多条 φ 同时按来路取值，彼此都从来路取得更新前的输入。
     class PhiInst : public Instruction
     {
       public:
@@ -446,6 +483,8 @@ namespace ME
         virtual void        accept(InsVisitor& visitor) override { visitor.visit(*this); }
         void                addIncoming(ValOp v, LabelOp l)
         {
+            // 一个前驱标签对应一个确定的值。即使条件跳转的两个目标恰好相同，
+            // 从同一个块到这里在本框架中也只登记一项，见 ControlFlowGraph::build。
             auto it = incomingVals.find(l);
             if (it != incomingVals.end())
             {

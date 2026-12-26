@@ -8,9 +8,15 @@
 
 namespace ME
 {
+    // 基本块（basic block）是一段中间代码。程序从块首进入，顺序执行到第一条终结指令
+    // （terminator）：br 转去另一个块或跳回自己，ret 把控制权还给调用者。
+    // 在有合流指令（φ，phi）的块中，先按刚刚走过的来路选好所有 φ 的输入，再执行普通指令。
+    // 因此插 φ 用 insertFront；若要在离开时更新循环变量，就把加法插到末尾跳转的前面。
     class Block : public Visitable
     {
       public:
+        // 双端队列（deque）两头都能插入。块拥有其中的指令对象：删除指令时释放它，
+        // 移动指令时仅把指针从旧块移至新块。对照 pass/instruction_operands.h 的 eraseInstructionsIf。
         std::deque<Instruction*> insts;
         size_t                   blockId;
 
